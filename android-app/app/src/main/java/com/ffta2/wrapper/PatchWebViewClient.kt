@@ -34,24 +34,47 @@ class PatchWebViewClient(
     }
 
     override fun shouldInterceptRequest(
-        view: WebView?,
-        request: WebResourceRequest?
-    ): WebResourceResponse? {
-        val req = request ?: return null
-        if (!req.isForMainFrame) return null
-        val url = req.url?.toString() ?: return null
-        if (!url.startsWith("https://ffta2.dev")) return null
+    view: WebView?,
+    request: WebResourceRequest?
+): WebResourceResponse? {
+    val req = request ?: return null
 
-        Log.i(TAG, "▶ intercepting main frame: $url")
-        return try {
-            val resp = fetchAndPatch(url)
-            Log.i(TAG, if (resp == null) "◀ null (deja pasar original)" else "◀ HTML parcheado OK")
-            resp
-        } catch (e: Throwable) {
-            Log.e(TAG, "✖ intercept FALLÓ, cae al original", e)
-            null
-        }
+    // Solo interceptar la navegación principal
+    if (!req.isForMainFrame) return null
+
+    // Obtener la URL solicitada
+    val uri = req.url ?: return null
+
+    // Solo interceptar ffta2.dev
+    if (uri.host != "ffta2.dev") return null
+
+    // No interceptar subrutas
+    val path = uri.path ?: ""
+    if (path.isNotEmpty() && path != "/") {
+        Log.i(TAG, "▶ NO interceptar (subruta): $uri")
+        return null
     }
+
+    Log.i(TAG, "▶ intercepting main frame: $uri")
+
+    return try {
+        val resp = fetchAndPatch(uri.toString())
+
+        Log.i(
+            TAG,
+            if (resp == null) {
+                "◀ null (deja pasar original)"
+            } else {
+                "◀ HTML parcheado OK"
+            }
+        )
+
+        resp
+    } catch (e: Throwable) {
+        Log.e(TAG, "✖ intercept FALLÓ, cae al original", e)
+        null
+    }
+}
 
     // ⚠️ Este método corre en un hilo de background.
 // NO tocar view.settings ni ningún API de WebView desde aquí.

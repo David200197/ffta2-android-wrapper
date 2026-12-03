@@ -132,6 +132,10 @@ function Cmd-Help {
     logs             Logcat solo de tu app (Ctrl+C para salir)
     logs-all         Logcat completo con filtro opcional:  .\dev logs-all chromium
     shot             Captura de pantalla -> .\screenshot\screenshot-YYYYMMDD-HHMMSS.png
+    shot-html        Guarda HTML+CSS+JS del viewport -> .\screenshot\html-YYYYMMDD-HHMMSS\
+                     (genera index.html, css/, js/, meta.json Y context.md con todo
+                      pegado en un solo markdown; usa Chrome DevTools Protocol via adb;
+                      sirve como contexto para la IA)
     clear            Borra los datos de la app (sesion Discord, storage, etc.)
 
   Dispositivo
@@ -240,6 +244,368 @@ function Cmd-Shot {
     Say "Guardada en $out" "Green"
 }
 
+<#
+ shot-html
+ ---------
+ En vez de una foto PNG, captura TODO el contexto del viewport actual del WebView:
+   - index.html      = document.documentElement.outerHTML (DOM vivo, post-JS)
+   - css/*.css       = cada <link rel=stylesheet> y cada <style> inline
+   - js/*.js         = cada <script src> (via fetch) y cada <script> inline
+   - meta.json       = URL, titulo, timestamp, PID, conteos
+
+ Como: el WebView tiene debugging activo en builds debug
+ (WebView.setWebContentsDebuggingEnabled(true) en MainActivity). Eso expone
+ un socket Unix "webview_devtools_remote_<pid>" que habla Chrome DevTools
+ Protocol (CDP). Hacemos `adb forward` a un puerto local, pedimos la lista
+ de paginas via HTTP (/json), conectamos al WebSocket y usamos
+ Runtime.evaluate para correr JS que extrae HTML/CSS/JS del propio contexto
+ de la pagina (mismo origen -> fetch funciona para todo lo de ffta2.dev).
+
+ Sirve para pegarle a un LLM: "toma este contexto, dime que cambiar en patch.js".
+#>
+function Cmd-ShotHtml {
+    Setup-Env; Require-Device
+
+    # --- 1. La app debe estar corriendo ---
+    $procId = ((& adb shell pidof $Package) | Out-String).Trim()
+    if (-not $procId) {
+        Fail "La app no esta corriendo. Ejecuta .\dev run primero."
+    }
+    $procId = ($procId -split "\s+")[0]
+
+    # --- 2. Carpeta de salida ---
+    $stamp  = Get-Date -Format "yyyyMMdd-HHmmss"
+    $dir    = Join-Path $Root "screenshot\html-$stamp"
+    $cssDir = Join-Path $dir "css"
+    $jsDir  = Join-Path $dir "js"
+    New-Item -ItemType Directory -Force -Path $dir, $cssDir, $jsDir | Out-Null
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+    # --- 3. Encontrar el socket de debugging del WebView ---
+    Say "Buscando socket de depuracion del WebView (pid $procId)..."
+    $unixOut  = (& adb shell cat /proc/net/unix) -join "`n"
+    $socketName = $null
+    $candidate  = "webview_devtools_remote_$procId"
+    if ($unixOut -match [regex]::Escape($candidate)) {
+        $socketName = $candidate
+    } elseif ($unixOut -match "(webview_devtools_remote\S+)") {
+        $socketName = $Matches[1]
+    }
+    if (-not $socketName) {
+        Fail "No encontre socket webview_devtools_remote. Necesitas un build debug (WebView debugging activo). Ejecuta .\dev run."
+    }
+    Say "Socket: $socketName" "Green"
+
+    # --- 4. Forward a un puerto local libre ---
+    $tcpListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $tcpListener.Start()
+    $localPort = ($tcpListener.LocalEndpoint).Port
+    $tcpListener.Stop()
+    & adb forward tcp:$localPort localabstract:$socketName | Out-Null
+    Say "Forward: localhost:$localPort -> $socketName"
+
+    # --- 5. Variables para CDP (accedidas por las funciones internas) ---
+    $ws  = $null
+    $cts = New-Object System.Threading.CancellationTokenSource
+    $script:cdpId = 0
+
+    # --- Funciones internas CDP (ven $ws y $cts por scoping de PowerShell) ---
+    function SendCdp([string]$method, $params) {
+        $script:cdpId++
+        $msg = @{ id = $script:cdpId; method = $method; params = $params } | ConvertTo-Json -Depth 20 -Compress
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($msg)
+        $seg   = [ArraySegment[byte]]::new($bytes)
+        $ws.SendAsync($seg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).Wait()
+        return $script:cdpId
+    }
+
+    function RecvMsg {
+        $ms  = New-Object System.IO.MemoryStream
+        $buf = New-Object byte[] 65536
+        $seg = [ArraySegment[byte]]::new($buf)
+        do {
+            $r = $ws.ReceiveAsync($seg, $cts.Token).Result
+            $ms.Write($buf, 0, $r.Count)
+        } while (-not $r.EndOfMessage)
+        $ms.Position = 0
+        $sr = New-Object System.IO.StreamReader($ms, [System.Text.Encoding]::UTF8)
+        return ($sr.ReadToEnd() | ConvertFrom-Json)
+    }
+
+    function SendRecv([string]$method, $params) {
+        $id = SendCdp $method $params
+        while ($true) {
+            $resp = RecvMsg
+            # Los eventos de CDP no traen id; los saltamos hasta que llegue
+            # la respuesta con el id que esperamos.
+            if ($resp.id -and $resp.id -eq $id) { return $resp }
+        }
+    }
+
+    try {
+        # --- 6. Lista de paginas via HTTP ---
+        Say "Obteniendo lista de paginas..."
+        $pagesJson = (Invoke-WebRequest "http://localhost:$localPort/json" -UseBasicParsing -TimeoutSec 10).Content
+        $pages = $pagesJson | ConvertFrom-Json
+        $page = $pages | Where-Object { $_.type -eq "page" } | Select-Object -First 1
+        if (-not $page) { Fail "No hay paginas en el WebView. ¿Carga ffta2.dev?" }
+        Say "Pagina: $($page.url)" "Green"
+
+        $wsUrl = $page.webSocketDebuggerUrl
+        if (-not $wsUrl) { Fail "La pagina no expone webSocketDebuggerUrl." }
+
+        # --- 7. Conectar WebSocket ---
+        Say "Conectando al WebSocket..."
+        $ws = New-Object System.Net.WebSockets.ClientWebSocket
+        $ws.ConnectAsync([Uri]$wsUrl, $cts.Token).Wait()
+        Say "Conectado." "Green"
+
+        # --- 8. Habilitar Runtime ---
+        SendRecv "Runtime.enable" @{} | Out-Null
+
+        # --- 9. Capturar HTML (DOM vivo) ---
+        Say "Capturando HTML..."
+        $resp = SendRecv "Runtime.evaluate" @{
+            expression     = "document.documentElement.outerHTML"
+            returnByValue  = $true
+        }
+        if ($resp.result.exceptionDetails) {
+            Fail "Error al obtener HTML: $($resp.result.exceptionDetails.text)"
+        }
+        $outerHtml = $resp.result.result.value
+        $htmlPath  = Join-Path $dir "index.html"
+        [System.IO.File]::WriteAllText($htmlPath, $outerHtml, $utf8)
+        Say "  HTML: $($outerHtml.Length) chars -> index.html" "Green"
+
+        # --- 10. Capturar CSS (inline + externo via fetch) ---
+        Say "Capturando CSS..."
+        $cssJs = @'
+(async function() {
+  var sheets = Array.from(document.styleSheets);
+  var result = [];
+  for (var i = 0; i < sheets.length; i++) {
+    var s = sheets[i];
+    if (s.href) {
+      try {
+        var r = await fetch(s.href, { credentials: "include" });
+        var text = await r.text();
+        result.push({ index: i, href: s.href, content: text, ok: true });
+      } catch(e) {
+        var fallback = "";
+        try {
+          var parts = [];
+          for (var j = 0; j < s.cssRules.length; j++) parts.push(s.cssRules[j].cssText);
+          fallback = parts.join("\n\n");
+        } catch(e2) {}
+        result.push({ index: i, href: s.href, content: fallback || ("/* FETCH FAILED: " + e.message + " */"), ok: false });
+      }
+    } else {
+      var inline = "";
+      try {
+        var parts = [];
+        for (var j = 0; j < s.cssRules.length; j++) parts.push(s.cssRules[j].cssText);
+        inline = parts.join("\n\n");
+      } catch(e) {
+        inline = s.ownerNode ? s.ownerNode.textContent : "";
+      }
+      result.push({ index: i, href: "", content: inline, ok: true });
+    }
+  }
+  return JSON.stringify(result);
+})()
+'@
+        $resp = SendRecv "Runtime.evaluate" @{
+            expression     = $cssJs
+            awaitPromise   = $true
+            returnByValue  = $true
+        }
+        if ($resp.result.exceptionDetails) {
+            Say "  WARN: error extrayendo CSS: $($resp.result.exceptionDetails.text)" "Yellow"
+            $cssData = @()
+        } else {
+            $cssData = $resp.result.result.value | ConvertFrom-Json
+        }
+        $cssCount = 0
+        $usedCssNames = @{}
+        $cssFiles = [System.Collections.Generic.List[hashtable]]::new()
+        foreach ($sheet in $cssData) {
+            if ($sheet.href) {
+                try {
+                    $u = [Uri]$sheet.href
+                    $name = [System.IO.Path]::GetFileName($u.AbsolutePath)
+                } catch { $name = "" }
+                if (-not $name -or $name -eq "/") { $name = "stylesheet-$($sheet.index).css" }
+            } else {
+                $name = "inline-$($sheet.index).css"
+            }
+            # Sanitizar nombre de archivo
+            $name = $name -replace '[^\w\.\-]', '_'
+            # Dedupe
+            if ($usedCssNames.ContainsKey($name)) {
+                $usedCssNames[$name]++
+                $base = [System.IO.Path]::GetFileNameWithoutExtension($name)
+                $name = "${base}-$($usedCssNames[$name]).css"
+            } else {
+                $usedCssNames[$name] = 0
+            }
+            $path = Join-Path $cssDir $name
+            [System.IO.File]::WriteAllText($path, $sheet.content, $utf8)
+            $cssFiles.Add(@{ name=$name; content=$sheet.content; source=$sheet.href; index=$sheet.index })
+            $cssCount++
+        }
+        Say "  CSS: $cssCount archivos -> css/" "Green"
+
+        # --- 11. Capturar JS (inline + externo via fetch) ---
+        Say "Capturando JS..."
+        $jsJs = @'
+(async function() {
+  var scripts = Array.from(document.scripts);
+  var result = [];
+  for (var i = 0; i < scripts.length; i++) {
+    var s = scripts[i];
+    if (s.src) {
+      try {
+        var r = await fetch(s.src, { credentials: "include" });
+        var text = await r.text();
+        result.push({ index: i, src: s.src, content: text, ok: true });
+      } catch(e) {
+        result.push({ index: i, src: s.src, content: "/* FETCH FAILED: " + e.message + " */", ok: false });
+      }
+    } else {
+      result.push({ index: i, src: "", content: s.textContent || "", ok: true });
+    }
+  }
+  return JSON.stringify(result);
+})()
+'@
+        $resp = SendRecv "Runtime.evaluate" @{
+            expression     = $jsJs
+            awaitPromise   = $true
+            returnByValue  = $true
+        }
+        if ($resp.result.exceptionDetails) {
+            Say "  WARN: error extrayendo JS: $($resp.result.exceptionDetails.text)" "Yellow"
+            $jsData = @()
+        } else {
+            $jsData = $resp.result.result.value | ConvertFrom-Json
+        }
+        $jsCount = 0
+        $usedJsNames = @{}
+        $jsFiles = [System.Collections.Generic.List[hashtable]]::new()
+        foreach ($script in $jsData) {
+            if ($script.src) {
+                try {
+                    $u = [Uri]$script.src
+                    $name = [System.IO.Path]::GetFileName($u.AbsolutePath)
+                } catch { $name = "" }
+                if (-not $name -or $name -eq "/") { $name = "script-$($script.index).js" }
+            } else {
+                $name = "inline-$($script.index).js"
+            }
+            $name = $name -replace '[^\w\.\-]', '_'
+            if ($usedJsNames.ContainsKey($name)) {
+                $usedJsNames[$name]++
+                $base = [System.IO.Path]::GetFileNameWithoutExtension($name)
+                $name = "${base}-$($usedJsNames[$name]).js"
+            } else {
+                $usedJsNames[$name] = 0
+            }
+            $path = Join-Path $jsDir $name
+            [System.IO.File]::WriteAllText($path, $script.content, $utf8)
+            $jsFiles.Add(@{ name=$name; content=$script.content; source=$script.src; index=$script.index })
+            $jsCount++
+        }
+        Say "  JS: $jsCount archivos -> js/" "Green"
+
+        # --- 12. Guardar metadata ---
+        $meta = [ordered]@{
+            url       = $page.url
+            title     = $page.title
+            timestamp = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+            package   = $Package
+            pid       = $procId
+            socket    = $socketName
+            htmlFile  = "index.html"
+            cssCount  = $cssCount
+            jsCount   = $jsCount
+        }
+        $metaPath = Join-Path $dir "meta.json"
+        $meta | ConvertTo-Json -Depth 5 | Out-File -FilePath $metaPath -Encoding utf8
+
+        # --- 13. Generar context.md (todo pegado en un solo markdown) ---
+        Say "Generando context.md..."
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.AppendLine('# Contexto capturado - ffta2-android-wrapper')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('- **URL:** ' + $page.url)
+        [void]$sb.AppendLine('- **Titulo:** ' + $page.title)
+        [void]$sb.AppendLine('- **Timestamp:** ' + $meta.timestamp)
+        [void]$sb.AppendLine('- **Package:** ' + $Package)
+        [void]$sb.AppendLine('- **PID:** ' + $procId)
+        [void]$sb.AppendLine('- **Socket:** ' + $socketName)
+        [void]$sb.AppendLine('- **HTML:** ' + $outerHtml.Length + ' chars')
+        [void]$sb.AppendLine('- **CSS:** ' + $cssCount + ' archivos')
+        [void]$sb.AppendLine('- **JS:** ' + $jsCount + ' archivos')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('---')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('## HTML (index.html)')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('```html')
+        [void]$sb.AppendLine($outerHtml)
+        [void]$sb.AppendLine('```')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('---')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('## CSS')
+        [void]$sb.AppendLine('')
+        foreach ($f in $cssFiles) {
+            $src = if ($f.source) { $f.source } else { '(inline)' }
+            [void]$sb.AppendLine('### css/' + $f.name + '  —  ' + $src)
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('```css')
+            [void]$sb.AppendLine($f.content)
+            [void]$sb.AppendLine('```')
+            [void]$sb.AppendLine('')
+        }
+        [void]$sb.AppendLine('---')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('## JS')
+        [void]$sb.AppendLine('')
+        foreach ($f in $jsFiles) {
+            $src = if ($f.source) { $f.source } else { '(inline)' }
+            [void]$sb.AppendLine('### js/' + $f.name + '  —  ' + $src)
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('```js')
+            [void]$sb.AppendLine($f.content)
+            [void]$sb.AppendLine('```')
+            [void]$sb.AppendLine('')
+        }
+        $ctxPath = Join-Path $dir 'context.md'
+        [System.IO.File]::WriteAllText($ctxPath, $sb.ToString(), $utf8)
+        Say "  context.md generado ($($sb.Length) chars)" "Green"
+
+        # --- 14. Cerrar WebSocket ---
+        try {
+            $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, "", $cts.Token).Wait() | Out-Null
+        } catch {}
+    }
+    finally {
+        # Siempre liberar el forward, incluso si algo falla
+        & adb forward --remove tcp:$localPort 2>$null
+    }
+
+    Say ""
+    Say "Carpeta guardada en: $dir" "Green"
+    Say "  index.html  (DOM vivo, $($outerHtml.Length) chars)"
+    Say "  css/        ($cssCount archivos)"
+    Say "  js/         ($jsCount archivos)"
+    Say "  meta.json   (URL, timestamp, etc.)"
+    Say "  context.md  (TODO pegado en un solo markdown para LLM)"
+    Say ""
+    Say "Tip: pega context.md a un LLM como contexto para iterar patch.js" "Cyan"
+}
+
 function Cmd-Devices { Setup-Env; & adb devices -l }
 
 function Cmd-Pair {
@@ -281,6 +647,7 @@ switch ($Command.ToLower()) {
     "logs"       { Cmd-Logs }
     "logs-all"   { Cmd-LogsAll }
     "shot"       { Cmd-Shot }
+    "shot-html"  { Cmd-ShotHtml }
     "clear"      { Cmd-Clear }
     "devices"    { Cmd-Devices }
     "pair"       { Cmd-Pair }
