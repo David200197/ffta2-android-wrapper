@@ -1,6 +1,7 @@
 package com.ffta2.wrapper
 
 import android.content.Context
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -10,22 +11,20 @@ import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
-/**
- * Intercepta SOLO el HTML principal de ffta2.dev y le inyecta el parche
- * (assets/patch.js) ANTES de que cargue el bundle del juego.
- *
- * El parche vive exclusivamente en los assets del APK. Para iterar:
- * edita android-app/app/src/main/assets/patch.js y ejecuta dev.bat run.
- * Sin servidor Node, sin cache, sin red para el parche.
- */
 class PatchWebViewClient(
     private val context: Context
 ) : WebViewClient() {
 
     companion object {
+        private const val TAG = "PatchWV"
         private const val ASSET_PATCH = "patch.js"
 
-        // Último recurso si el assets falta o está corrupto (no debería).
+        // UA que usamos tanto en MainActivity (WebSettings) como aquí,
+        // para no tocar WebView.getSettings() desde el hilo de background.
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
         private const val MINIMAL_FALLBACK =
             "(function(){var r=window.matchMedia.bind(window);" +
             "window.matchMedia=function(q){var m=r(q);" +
@@ -42,60 +41,79 @@ class PatchWebViewClient(
         if (!req.isForMainFrame) return null
         val url = req.url?.toString() ?: return null
         if (!url.startsWith("https://ffta2.dev")) return null
+
+        Log.i(TAG, "▶ intercepting main frame: $url")
         return try {
-            fetchAndPatch(url, view)
-        } catch (_: Throwable) {
+            val resp = fetchAndPatch(url)
+            Log.i(TAG, if (resp == null) "◀ null (deja pasar original)" else "◀ HTML parcheado OK")
+            resp
+        } catch (e: Throwable) {
+            Log.e(TAG, "✖ intercept FALLÓ, cae al original", e)
             null
         }
     }
 
-    private fun fetchAndPatch(url: String, view: WebView?): WebResourceResponse? {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            connectTimeout = 15000
-            readTimeout = 15000
-            val cookies = CookieManager.getInstance().getCookie(url)
-            if (!cookies.isNullOrEmpty()) setRequestProperty("Cookie", cookies)
-            setRequestProperty("User-Agent", view?.settings?.userAgentString ?: "Mozilla/5.0")
-            setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        }
-
-        val code = conn.responseCode
-        if (code !in 200..299) return null
-
-        val contentType = conn.contentType ?: "text/html"
-        if (!contentType.contains("text/html", ignoreCase = true)) return null
-
-        var charset = "utf-8"
-        val cs = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE)
-            .find(contentType)?.groupValues?.get(1)
-        if (!cs.isNullOrEmpty()) charset = cs
-
-        var html: String
-        conn.inputStream.use { ins ->
-            html = ins.bufferedReader(charset(charset)).readText()
-        }
-
-        val patch = readFromAssets()
-        val inject = "<script>\n$patch\n</script>"
-
-        val headRegex = Regex("(<head[^>]*>)", RegexOption.IGNORE_CASE)
-        html = if (headRegex.containsMatchIn(html)) {
-            html.replace(headRegex, "${'$'}1" + inject)
-        } else {
-            inject + html
-        }
-
-        val bytes = html.toByteArray(Charsets.UTF_8)
-        return WebResourceResponse("text/html; charset=utf-8", "utf-8", ByteArrayInputStream(bytes))
+    // ⚠️ Este método corre en un hilo de background.
+// NO tocar view.settings ni ningún API de WebView desde aquí.
+    private fun fetchAndPatch(url: String): WebResourceResponse? {
+    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = true
+        connectTimeout = 15000
+        readTimeout = 15000
+        val cookies = CookieManager.getInstance().getCookie(url)
+        if (!cookies.isNullOrEmpty()) setRequestProperty("Cookie", cookies)
+        setRequestProperty("User-Agent", DESKTOP_UA)
+        setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
     }
+
+    val code = conn.responseCode
+    val contentType = conn.contentType ?: "(none)"
+    Log.i(TAG, "GET $url -> $code, ct=$contentType")
+    if (code !in 200..299) return null
+    if (!contentType.contains("text/html", ignoreCase = true)) return null
+
+    var charset = "utf-8"
+    val cs = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE)
+        .find(contentType)?.groupValues?.get(1)
+    if (!cs.isNullOrEmpty()) charset = cs
+
+    var html: String
+    conn.inputStream.use { ins ->
+        html = ins.bufferedReader(charset(charset)).readText()
+    }
+    Log.i(TAG, "HTML descargado: ${html.length} chars")
+
+    val patch = readFromAssets()
+    Log.i(TAG, "patch.js: ${patch.length} chars, primera línea: ${patch.lineSequence().firstOrNull()}")
+    val inject = "<script>\n$patch\n</script>"
+
+    val headRegex = Regex("(<head[^>]*>)", RegexOption.IGNORE_CASE)
+    val injected = if (headRegex.containsMatchIn(html)) {
+        // Variante LAMBDA: no interpreta $ ni ${...} como grupos de regex.
+        // Imprescindible porque patch.js contiene template literals como
+        // `width=${DESKTOP_WIDTH}` y Matcher.replaceAll explotaría.
+        headRegex.replace(html) { m -> m.value + inject }
+    } else {
+        Log.w(TAG, "no se encontró <head>, prepend del patch")
+        inject + html
+    }
+    Log.i(TAG, "HTML inyectado: ${injected.length} chars")
+
+    val bytes = injected.toByteArray(Charsets.UTF_8)
+
+    // ⚠️ mimeType = SOLO "text/html". Si le metes "text/html; charset=utf-8"
+    // el WebView no lo reconoce y renderiza el HTML como texto plano.
+    // El charset va en el segundo parámetro (encoding).
+    return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(bytes))
+}
 
     private fun readFromAssets(): String = try {
         context.assets.open(ASSET_PATCH)
             .bufferedReader(Charsets.UTF_8)
             .use { it.readText() }
-    } catch (_: Throwable) {
+    } catch (e: Throwable) {
+        Log.e(TAG, "no se pudo leer assets/$ASSET_PATCH, uso fallback", e)
         MINIMAL_FALLBACK
     }
 }

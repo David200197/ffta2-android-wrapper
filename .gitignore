@@ -2,3 +2,4 @@ apk/
 **/node_modules/
 # mkctx - generated context
 mkctx/
+screenshot/

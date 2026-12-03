@@ -131,7 +131,7 @@ function Cmd-Help {
     restart          Cierra y vuelve a abrir (recarga la pagina)
     logs             Logcat solo de tu app (Ctrl+C para salir)
     logs-all         Logcat completo con filtro opcional:  .\dev logs-all chromium
-    shot             Captura de pantalla -> .\screenshot.png
+    shot             Captura de pantalla -> .\screenshot\screenshot-YYYYMMDD-HHMMSS.png
     clear            Borra los datos de la app (sesion Discord, storage, etc.)
 
   Dispositivo
@@ -229,9 +229,14 @@ function Cmd-LogsAll {
 
 function Cmd-Shot {
     Setup-Env; Require-Device
-    $out = Join-Path $Root "screenshot.png"
-    # exec-out evita corrupcion de binario en PowerShell: usamos cmd
+    $dir  = Join-Path $Root "screenshot"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $name = "screenshot-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".png"
+    $out  = Join-Path $dir $name
     cmd /c "adb exec-out screencap -p > `"$out`""
+    if (-not (Test-Path $out) -or (Get-Item $out).Length -eq 0) {
+        Fail "No se pudo guardar la captura (¿esta desbloqueado el telefono?)"
+    }
     Say "Guardada en $out" "Green"
 }
 

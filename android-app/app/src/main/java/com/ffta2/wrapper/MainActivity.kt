@@ -13,10 +13,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val TARGET = "https://ffta2.dev/"
-
-        private const val UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,7 +36,7 @@ class MainActivity : Activity() {
             loadWithOverviewMode = true
             useWideViewPort = true
             mediaPlaybackRequiresUserGesture = false
-            userAgentString = UA
+            userAgentString = PatchWebViewClient.DESKTOP_UA
             textZoom = 100
         }
 
