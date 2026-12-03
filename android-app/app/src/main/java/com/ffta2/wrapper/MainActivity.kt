@@ -34,7 +34,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        WebView.setWebContentsDebuggingEnabled(true)
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
         webView = WebView(this)
         setContentView(webView)
@@ -63,17 +63,23 @@ class MainActivity : Activity() {
         webView.webChromeClient = WebChromeClient()
 
         // Pulsacion larga sobre la web = reconfigurar la URL del patch-server.
+        // Solo en debug: en release el parche va empaquetado en assets.
         webView.setOnLongClickListener {
-            showUrlDialog(force = true)
-            true
+            if (BuildConfig.DEBUG) {
+                showUrlDialog(force = true)
+                true
+            } else {
+                false
+            }
         }
 
         patchUrl = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_PATCH_URL, null) ?: DEFAULT_PATCH_URL
 
         if (savedInstanceState == null) {
-            // Primer arranque: si la URL sigue siendo el default, pregunta al usuario.
-            if (patchUrl == DEFAULT_PATCH_URL) {
+            // Primer arranque solo en debug: si la URL sigue siendo el default, pregunta.
+            // En release no se pregunta nada: se usa assets/patch.js directamente.
+            if (BuildConfig.DEBUG && patchUrl == DEFAULT_PATCH_URL) {
                 showUrlDialog(force = false)
             } else {
                 startLoading()
@@ -112,7 +118,6 @@ class MainActivity : Activity() {
                     getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                         .edit().putString(KEY_PATCH_URL, v).apply()
                 }
-                // cerrar teclado
                 (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
                     .hideSoftInputFromWindow(input.windowToken, 0)
                 startLoading()
@@ -126,7 +131,10 @@ class MainActivity : Activity() {
     }
 
     private fun startLoading() {
-        webView.webViewClient = PatchWebViewClient(patchUrl)
+        // Debug: pasa la URL -> el client intenta online, cachea, y cae a assets.
+        // Release: pasa null -> el client usa SOLO assets/patch.js (autocontenido).
+        val urlForClient = if (BuildConfig.DEBUG) patchUrl else null
+        webView.webViewClient = PatchWebViewClient(this, urlForClient)
         if (webView.url == null) webView.loadUrl(TARGET)
     }
 

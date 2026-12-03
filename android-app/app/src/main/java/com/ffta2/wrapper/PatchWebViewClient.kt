@@ -1,37 +1,54 @@
 package com.ffta2.wrapper
 
+import android.content.Context
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Intercepta SOLO el documento HTML principal de ffta2.dev, lo descarga con
- * las cookies del WebView, inyecta el parche JS (traido fresco desde el
- * patch-server de tu PC) como primer <script> de <head>, y se lo devuelve al
- * WebView. Todo lo demas (JS, CSS, imagenes, WebSocket, XHR) fluye normal por
- * el WebView sobre el origen real https://ffta2.dev -> Discord OAuth, login y
- * multiplayer funcionan intactos.
+ * En DEBUG: intenta bajar patch.js del patch-server (online). Si lo logra, lo
+ * usa y lo cachea en filesDir/patch.js. Si falla, usa esa cache o, en ultima
+ * instancia, el patch.js empaquetado en assets.
+ *
+ * En RELEASE: usa SOLO assets/patch.js (autocontenido). Nunca toca la red
+ * para el parche.
  */
-class PatchWebViewClient(private val patchUrl: String) : WebViewClient() {
+class PatchWebViewClient(
+    private val context: Context,
+    private val patchUrl: String?   // null en release
+) : WebViewClient() {
+
+    companion object {
+        private const val ASSET_PATCH = "patch.js"
+        private const val CACHE_PATCH = "patch.js"
+
+        // Ultimo recurso si ni assets ni server responden.
+        private const val MINIMAL_FALLBACK =
+            "(function(){var r=window.matchMedia.bind(window);" +
+            "window.matchMedia=function(q){var m=r(q);" +
+            "if(/\\(\\s*pointer\\s*:\\s*coarse\\s*\\)/.test(q))" +
+            "try{Object.defineProperty(m,'matches',{get:function(){return /(\\(\\s*pointer\\s*:\\s*fine\\s*\\))/.test(q)},configurable:true})}catch(e){}" +
+            "return m};console.warn('[ffta2-wrapper] sin patch.js (assets+server); fallback minimo')})();"
+    }
 
     override fun shouldInterceptRequest(
         view: WebView?,
         request: WebResourceRequest?
     ): WebResourceResponse? {
         val req = request ?: return null
-        // Solo el frame principal y solo ffta2.dev.
         if (!req.isForMainFrame) return null
         val url = req.url?.toString() ?: return null
         if (!url.startsWith("https://ffta2.dev")) return null
         return try {
             fetchAndPatch(url, view)
         } catch (e: Throwable) {
-            null // si algo falla, el WebView carga la pagina original sin parche
+            null
         }
     }
 
@@ -41,13 +58,9 @@ class PatchWebViewClient(private val patchUrl: String) : WebViewClient() {
             instanceFollowRedirects = true
             connectTimeout = 15000
             readTimeout = 15000
-            // Forward de cookies del WebView (sesion, login, etc.).
             val cookies = CookieManager.getInstance().getCookie(url)
             if (!cookies.isNullOrEmpty()) setRequestProperty("Cookie", cookies)
-            setRequestProperty(
-                "User-Agent",
-                view?.settings?.userAgentString ?: "Mozilla/5.0"
-            )
+            setRequestProperty("User-Agent", view?.settings?.userAgentString ?: "Mozilla/5.0")
             setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         }
 
@@ -58,7 +71,8 @@ class PatchWebViewClient(private val patchUrl: String) : WebViewClient() {
         if (!contentType.contains("text/html", ignoreCase = true)) return null
 
         var charset = "utf-8"
-        val cs = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE).find(contentType)?.groupValues?.get(1)
+        val cs = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE)
+            .find(contentType)?.groupValues?.get(1)
         if (!cs.isNullOrEmpty()) charset = cs
 
         var html: String
@@ -66,24 +80,10 @@ class PatchWebViewClient(private val patchUrl: String) : WebViewClient() {
             html = ins.bufferedReader(charset(charset)).readText()
         }
 
-        // Traer el parche fresco del patch-server de tu PC.
-        val patch: String = try {
-            URL(patchUrl).readText(Charsets.UTF_8)
-        } catch (e: Throwable) {
-            // Si el PC no esta disponible, fallback minimo: solo el bypass del gate.
-            "(function(){var r=window.matchMedia.bind(window);" +
-            "window.matchMedia=function(q){var m=r(q);" +
-            "if(/\\(\\s*pointer\\s*:\\s*coarse\\s*\\)/.test(q))" +
-            "try{Object.defineProperty(m,'matches',{get:function(){return /\\(\\s*pointer\\s*:\\s*fine\\s*\\)/.test(q)},configurable:true})}catch(e){}" +
-            "return m};console.warn('[ffta2-wrapper] patch-server offline, usando fallback')})();"
-        }
-
+        val patch = loadPatch()
         val inject = "<script>\n$patch\n</script>"
 
-        // Insertar el script como primer hijo de <head> (document-start efectivo).
         val headRegex = Regex("(<head[^>]*>)", RegexOption.IGNORE_CASE)
-        // En Kotlin "$1" no es interpolation valida (es backreference de regex);
-        // hay que escribir el '$' literal como ${'$'}.
         html = if (headRegex.containsMatchIn(html)) {
             html.replace(headRegex, "${'$'}1" + inject)
         } else {
@@ -91,10 +91,43 @@ class PatchWebViewClient(private val patchUrl: String) : WebViewClient() {
         }
 
         val bytes = html.toByteArray(Charsets.UTF_8)
-        return WebResourceResponse(
-            "text/html; charset=utf-8",
-            "utf-8",
-            ByteArrayInputStream(bytes)
-        )
+        return WebResourceResponse("text/html; charset=utf-8", "utf-8", ByteArrayInputStream(bytes))
+    }
+
+    // ------------------------------------------------------------------
+    //  Carga del parche segun modo (DEBUG vs RELEASE)
+    // ------------------------------------------------------------------
+    private fun loadPatch(): String {
+        // 1) RELEASE: solo assets (autocontenido), nunca red.
+        if (!BuildConfig.DEBUG) return readFromAssets()
+
+        // 2) DEBUG: intenta online.
+        val online = patchUrl?.let { tryFetch(it) }
+        if (online != null) {
+            // Guarda copia persistente para el proximo arranque sin server.
+            try { File(context.filesDir, CACHE_PATCH).writeText(online) } catch (_: Throwable) {}
+            return online
+        }
+
+        // 3) DEBUG sin server: cache persistente.
+        val cached = File(context.filesDir, CACHE_PATCH)
+        if (cached.exists()) {
+            return try { cached.readText() } catch (_: Throwable) { readFromAssets() }
+        }
+
+        // 4) DEBUG sin cache: assets empaquetado.
+        return readFromAssets()
+    }
+
+    private fun tryFetch(url: String): String? = try {
+        URL(url).readText(Charsets.UTF_8)
+    } catch (_: Throwable) { null }
+
+    private fun readFromAssets(): String = try {
+        context.assets.open(ASSET_PATCH)
+            .bufferedReader(Charsets.UTF_8)
+            .use { it.readText() }
+    } catch (_: Throwable) {
+        MINIMAL_FALLBACK
     }
 }

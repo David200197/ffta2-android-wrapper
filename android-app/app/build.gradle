@@ -15,6 +15,8 @@ android {
         versionName "1.0"
     }
 
+    buildFeatures { buildConfig true }
+
     buildTypes {
         release {
             minifyEnabled false
@@ -31,3 +33,17 @@ android {
 }
 
 dependencies {}
+
+// Task opcional: baja patch.js del server y lo deja en src/main/assets/.
+// Uso:  ./gradlew downloadPatchToAssets -PpatchUrl=http://192.168.1.50:8787/patch.js
+// Luego compilas release normal y ese patch.js queda empaquetado.
+tasks.register("downloadPatchToAssets") {
+    doLast {
+        def url = project.findProperty("patchUrl")?.toString()
+        if (!url) throw new GradleException("Falta -PpatchUrl=http://IP:8787/patch.js")
+        def out = file("src/main/assets/patch.js")
+        out.parentFile.mkdirs()
+        out.text = new URL(url).text
+        println("patch.js descargado a ${out}")
+    }
+}
