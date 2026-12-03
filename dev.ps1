@@ -1,7 +1,10 @@
 <#
  dev.ps1 - CLI todo-en-uno para ffta2-android-wrapper (sin Android Studio abierto)
- Ponlo en la raiz del proyecto (junto a android-app\ y patch-server\).
+ Ponlo en la raiz del proyecto (junto a android-app\).
  Uso:  .\dev.ps1 <comando>      o      dev <comando>   (via dev.bat)
+
+ Sin Node ni patch-server: el parche vive en android-app\app\src\main\assets\patch.js
+ y se empaqueta en el APK en cada build. Para iterar: editas ese archivo y "run".
 #>
 
 param(
@@ -13,7 +16,6 @@ $ErrorActionPreference = "Stop"
 
 $Root      = $PSScriptRoot
 $AppDir    = Join-Path $Root "android-app"
-$ServerDir = Join-Path $Root "patch-server"
 $Package   = "com.ffta2.wrapper"
 $Activity  = "$Package/.MainActivity"
 $ApkOut    = Join-Path $AppDir "app\build\outputs\apk\debug\app-debug.apk"
@@ -34,6 +36,19 @@ function Get-Prop($file, $key) {
     return $v
 }
 
+# Devuelve la version mayor de Java de un JAVA_HOME (lee el archivo "release"); 0 si no puede
+function Get-JavaMajor($javaHome) {
+    $rel = Join-Path $javaHome "release"
+    if (-not (Test-Path $rel)) { return 0 }
+    $line = Get-Content $rel | Where-Object { $_ -match '^JAVA_VERSION=' } | Select-Object -First 1
+    if ($line -match 'JAVA_VERSION="?(\d+)(?:\.(\d+))?') {
+        $maj = [int]$Matches[1]
+        if ($maj -eq 1 -and $Matches[2]) { return [int]$Matches[2] }
+        return $maj
+    }
+    return 0
+}
+
 function Setup-Env {
     # SDK
     $sdk = $env:ANDROID_HOME
@@ -44,16 +59,22 @@ function Setup-Env {
     $env:ANDROID_HOME = $sdk
     $env:ANDROID_SDK_ROOT = $sdk
 
-    # Java (JDK 17)
-    if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME "bin\java.exe"))) {
-        $jh = Get-Prop (Join-Path $AppDir ".gradle\config.properties") "java.home"
-        if (-not $jh -or -not (Test-Path $jh)) { $jh = "C:\Program Files\Android\Android Studio\jbr" }
-        if (Test-Path (Join-Path $jh "bin\java.exe")) { $env:JAVA_HOME = $jh }
-        elseif (-not (Get-Command java -ErrorAction SilentlyContinue)) {
-            Fail "No encuentro Java 17. Instala con: winget install Microsoft.OpenJDK.17"
-        }
+    # Java: Gradle 8.0 necesita JDK 17 (soporta hasta 19). Busca uno compatible y lo fuerza.
+    $cands = @()
+    $cands += (Get-Prop (Join-Path $AppDir ".gradle\config.properties") "java.home")
+    $cands += $env:JAVA_HOME
+    $cands += "C:\Program Files\Android\Android Studio\jbr"
+    $cands += (Get-ChildItem -Path "C:\Program Files\Microsoft\jdk-17*", "C:\Program Files\Eclipse Adoptium\jdk-17*", "C:\Program Files\Java\jdk-17*", "C:\Program Files\Zulu\zulu-17*", "C:\Program Files\Amazon Corretto\jdk17*" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $cands = $cands | Where-Object { $_ -and (Test-Path (Join-Path $_ "bin\java.exe")) } | Select-Object -Unique
+
+    $chosen = $cands | Where-Object { (Get-JavaMajor $_) -eq 17 } | Select-Object -First 1
+    if (-not $chosen) { $chosen = $cands | Where-Object { $m = Get-JavaMajor $_; $m -ge 11 -and $m -le 19 } | Select-Object -First 1 }
+    if (-not $chosen) {
+        $found = ($cands | ForEach-Object { "$_ (Java $(Get-JavaMajor $_))" }) -join "; "
+        Fail "No encontre un JDK compatible (17). Encontrados: [$found]. Instala con: winget install Microsoft.OpenJDK.17"
     }
-    if ($env:JAVA_HOME) { $env:Path = "$($env:JAVA_HOME)\bin;$($env:Path)" }
+    $env:JAVA_HOME = $chosen
+    $env:Path = "$chosen\bin;$($env:Path)"
 
     # adb
     $pt = Join-Path $sdk "platform-tools"
@@ -88,19 +109,12 @@ function Require-Device {
     }
 }
 
-function Get-LanIP {
-    $ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -notmatch "^(127\.|169\.254\.)" -and $_.InterfaceAlias -notmatch "vEthernet|VirtualBox|VMware|Loopback" } |
-        Select-Object -First 1 -ExpandProperty IPAddress
-    return $ip
-}
-
 # ---------- comandos ----------
 
 function Cmd-Help {
 @"
 
-  dev - ffta2-android-wrapper
+  dev - ffta2-android-wrapper   (solo Kotlin, sin Node)
 
   Compilar / instalar
     run              Compila + instala + abre la app en el telefono   (el de todos los dias)
@@ -114,11 +128,11 @@ function Cmd-Help {
   App en el telefono
     launch           Abre la app
     stop             Cierra la app
-    restart          Cierra y vuelve a abrir (para recargar patch.js)
+    restart          Cierra y vuelve a abrir (recarga la pagina)
     logs             Logcat solo de tu app (Ctrl+C para salir)
     logs-all         Logcat completo con filtro opcional:  .\dev logs-all chromium
     shot             Captura de pantalla -> .\screenshot.png
-    clear            Borra los datos de la app (resetea la URL del patch, sesion, etc.)
+    clear            Borra los datos de la app (sesion Discord, storage, etc.)
 
   Dispositivo
     devices          Lista dispositivos adb
@@ -126,14 +140,12 @@ function Cmd-Help {
     connect IP:PORT  Conecta por Wi-Fi
     disconnect       Desconecta dispositivos Wi-Fi
 
-  Patch server
-    server           Levanta el patch-server (Node, puerto 8787)
-    ip               Muestra la URL del patch.js para pegar en la app
-    all              Abre el server en otra ventana + run
-
   Otros
-    doctor           Revisa Java, SDK, adb, Node y dispositivo
+    doctor           Revisa Java, SDK, adb y dispositivo
     help             Esta ayuda
+
+  Iterar el parche:
+    edita  android-app\app\src\main\assets\patch.js  y ejecuta  .\dev run
 
 "@ | Write-Host
 }
@@ -144,11 +156,8 @@ function Cmd-Doctor {
     Say "JAVA_HOME    = $env:JAVA_HOME" "Green"
     & java -version 2>&1 | ForEach-Object { Write-Host "   $_" }
     & adb version | Select-Object -First 1 | ForEach-Object { Write-Host "   $_" }
-    if (Get-Command node -ErrorAction SilentlyContinue) { Say "Node $(node -v)" "Green" } else { Say "Node NO encontrado" "Yellow" }
     Say "Dispositivos:"
     & adb devices
-    $ip = Get-LanIP
-    if ($ip) { Say "IP del PC: $ip  ->  http://${ip}:8787/patch.js" "Green" }
 }
 
 function Cmd-Build   { Setup-Env; Say "Compilando (assembleDebug)...";  Gradle @("assembleDebug");  Say "APK: $ApkOut" "Green" }
@@ -207,7 +216,6 @@ function Cmd-Logs {
         }
     }
     if (-not $procId) { Fail "No pude obtener el PID de la app." }
-    # Si el PID usa varios procesos, nos quedamos con el primero
     $procId = ($procId -split "\s+")[0]
     Say "Logcat de $Package (pid $procId). Ctrl+C para salir." "Green"
     & adb logcat -v time --pid=$procId
@@ -248,33 +256,6 @@ function Cmd-Connect {
 
 function Cmd-Disconnect { Setup-Env; & adb disconnect }
 
-function Ensure-Node {
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Fail "Node.js no esta instalado (winget install OpenJS.NodeJS.LTS)" }
-}
-
-function Cmd-Server {
-    Ensure-Node
-    Push-Location $ServerDir
-    try {
-        Say "Patch server (Ctrl+C para detener)..." "Green"
-        & node server.js
-    } finally { Pop-Location }
-}
-
-function Cmd-Ip {
-    $ip = Get-LanIP
-    if ($ip) { Say "Pega esto en la app (o pulsacion larga sobre la web):" ; Write-Host "   http://${ip}:8787/patch.js" -ForegroundColor Green }
-    else { Fail "No pude detectar tu IP local." }
-}
-
-function Cmd-All {
-    Ensure-Node
-    Say "Abriendo patch-server en otra ventana..."
-    Start-Process powershell -ArgumentList "-NoExit", "-NoProfile", "-Command", "Set-Location '$ServerDir'; node server.js"
-    Cmd-Run
-    Cmd-Ip
-}
-
 # ---------- dispatch ----------
 
 switch ($Command.ToLower()) {
@@ -300,8 +281,5 @@ switch ($Command.ToLower()) {
     "pair"       { Cmd-Pair }
     "connect"    { Cmd-Connect }
     "disconnect" { Cmd-Disconnect }
-    "server"     { Cmd-Server }
-    "ip"         { Cmd-Ip }
-    "all"        { Cmd-All }
     default      { Write-Host "Comando desconocido: $Command" -ForegroundColor Red; Cmd-Help; exit 1 }
 }
