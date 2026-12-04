@@ -18,6 +18,7 @@
   const warn   = (...a) => console.warn(PREFIX, STYLE, ...a);
 
   log('=== patch.js INICIADO ===');
+  log('VERSION:', "3.0.0");
   log('URL:', location.href);
   log('UA :', navigator.userAgent);
   log('device:', (window.screen && (screen.width + 'x' + screen.height)) || 'N/A');
