@@ -11,14 +11,18 @@
 (() => {
   'use strict';
 
+  const VERSION = '3.0.1';
+
+  window.__ffta2Patch = { v: VERSION, at: Date.now() };
+
   // ===== LOG ================================================================
   const PREFIX = '%c[ffta2-wrapper]';
-  const STYLE  = 'color:#3fa9ff;font-weight:bold';
-  const log    = (...a) => console.log(PREFIX, STYLE, ...a);
-  const warn   = (...a) => console.warn(PREFIX, STYLE, ...a);
+  const STYLE = 'color:#3fa9ff;font-weight:bold';
+  const log = (...a) => console.log(PREFIX, STYLE, ...a);
+  const warn = (...a) => console.warn(PREFIX, STYLE, ...a);
 
   log('=== patch.js INICIADO ===');
-  log('VERSION:', "3.0.0");
+  log('VERSION:', VERSION);
   log('URL:', location.href);
   log('UA :', navigator.userAgent);
   log('device:', (window.screen && (screen.width + 'x' + screen.height)) || 'N/A');
@@ -35,7 +39,7 @@
   // ===== 1) Parche de matchMedia (puerta + UX escritorio) ===================
   const realMatchMedia = window.matchMedia.bind(window);
   const reCoarse = /\(\s*pointer\s*:\s*coarse\s*\)/i;
-  const reFine   = /\(\s*pointer\s*:\s*fine\s*\)/i;
+  const reFine = /\(\s*pointer\s*:\s*fine\s*\)/i;
   let mmCalls = 0;
 
   window.matchMedia = function (query) {
@@ -64,9 +68,9 @@
   // Verificacion inmediata: si el override funciona, estos valores son fijos.
   try {
     const coarse = window.matchMedia('(pointer: coarse)').matches;
-    const fine   = window.matchMedia('(pointer: fine)').matches;
+    const fine = window.matchMedia('(pointer: fine)').matches;
     log('verificacion -> pointer:coarse =', coarse, '(esperado false)');
-    log('verificacion -> pointer:fine   =', fine,   '(esperado true)');
+    log('verificacion -> pointer:fine   =', fine, '(esperado true)');
     if (coarse !== false || fine !== true) {
       warn('!!! el override de matchMedia NO esta funcionando');
     }
