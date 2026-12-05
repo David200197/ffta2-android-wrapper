@@ -1,7 +1,10 @@
 package com.ffta2.wrapper
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -9,6 +12,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -17,8 +21,15 @@ class MainActivity : Activity() {
 
     private lateinit var webView: WebView
 
+    // ---- Selector de archivos (ROM .nds) ----
+    // El WebView NO abre dialogos de archivos por si mismo: le pide a la app
+    // host via WebChromeClient.onShowFileChooser(). Sin esto, el boton
+    // "Choose ROM" de ffta2.dev muere en silencio en Android.
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
     companion object {
         private const val TARGET = "https://ffta2.dev/"
+        private const val REQ_FILE_CHOOSER = 1001
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,7 +67,49 @@ class MainActivity : Activity() {
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, true)
 
-        webView.webChromeClient = WebChromeClient()
+        // WebChromeClient CON soporte de <input type="file">.
+        // El por defecto devuelve false en onShowFileChooser() -> el input
+        // se cancela en silencio y el boton "Choose ROM" parece muerto.
+        webView.webChromeClient = object : WebChromeClient() {
+
+            @Suppress("DEPRECATION")
+            override fun onShowFileChooser(
+                view: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: FileChooserParams?
+            ): Boolean {
+                if (callback == null) return false
+
+                // Si habia un dialogo previo sin resolver, liberarlo
+                // (si no, el WebView ignora futuras peticiones de archivos).
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = callback
+
+                // NO usamos params.createIntent(): el accept del juego es
+                // ".nds,.zip,..." y ".nds" no es un MIME type valido, con lo
+                // que muchos selectores no muestran nada o crashea el intent.
+                // Con "*/*" ves todos los archivos y eliges tu ROM.
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+
+                return try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(
+                        Intent.createChooser(intent, "Elige tu ROM (.nds / .zip)"),
+                        REQ_FILE_CHOOSER
+                    )
+                    true
+                } catch (e: ActivityNotFoundException) {
+                    // No hay app que sepa abrir el selector: liberar y fallar.
+                    pendingFileCallback = null
+                    callback.onReceiveValue(null)
+                    false
+                }
+            }
+        }
 
         if (savedInstanceState == null) {
             startLoading()
@@ -64,8 +117,43 @@ class MainActivity : Activity() {
             webView.restoreState(savedInstanceState)
         }
 
-        // Oculta las barras en cuanto el decorView esté attachado.
+        // Oculta las barras en cuanto el decorView este attachado.
         window.decorView.post { hideSystemBars() }
+    }
+
+    // Recibe el archivo elegido y se lo entrega al <input type="file"> del
+    // juego via el callback guardado. SIEMPRE hay que invocar
+    // onReceiveValue() (tambien al cancelar): si no, el WebView queda
+    // "pegado" y el boton deja de responder hasta reiniciar la app.
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val callback = pendingFileCallback
+            pendingFileCallback = null
+
+            val uris: Array<Uri>? = if (resultCode == RESULT_OK && data != null) {
+                // Priorizar clipData (seleccion multiple); caer a data.data.
+                val clip = data.clipData
+                if (clip != null && clip.itemCount > 0) {
+                    Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                } else {
+                    data.data?.let { arrayOf(it) }
+                }
+            } else {
+                null // cancelado por el usuario
+            }
+            callback?.onReceiveValue(uris)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onDestroy() {
+        // Si la app muere con un dialogo abierto, liberar el callback.
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
+        super.onDestroy()
     }
 
     // Edge-to-edge: dibujar bajo cutout + barras, barras transparentes
@@ -74,7 +162,7 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.TRANSPARENT
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // Sin "contrast scrim" gris detrás de las barras translúcidas
+            // Sin "contrast scrim" gris detras de las barras translucidas
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
         }
@@ -122,7 +210,7 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        // Re-ocultar tras diálogos, rotación, volver de segundo plano, etc.
+        // Re-ocultar tras dialogos, rotacion, volver de segundo plano, etc.
         if (hasFocus) hideSystemBars()
     }
 
