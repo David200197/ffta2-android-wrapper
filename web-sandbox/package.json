@@ -1,0 +1,15 @@
+{
+  "name": "ffta2-web-sandbox",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Prueba patch.js sobre ffta2.dev en Chromium (Playwright), replicando PatchWebViewClient.kt",
+  "main": "sandbox.js",
+  "scripts": {
+    "setup": "playwright install chromium",
+    "start": "node sandbox.js",
+    "shot": "node sandbox.js --shot",
+    "test": "node test/inject.test.js"
+  },
+  "engines": { "node": ">=18.3" },
+  "dependencies": { "playwright": "^1.49.0" }
+}
