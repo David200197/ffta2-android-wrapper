@@ -53,8 +53,14 @@ class MainActivity : Activity() {
             allowFileAccess = false
             allowContentAccess = false
             cacheMode = WebSettings.LOAD_DEFAULT
-            setSupportZoom(true)
-            builtInZoomControls = true
+            // ZOOM desactivado (fix "el zoom se activa solo"): sin soporte de
+            // zoom el WebView no responde ni a pinch ni a doble-toque, que es
+            // lo que disparaba el zoom jugando (toques rapidos). patch.js
+            // ademas congela la escala en el meta viewport (user-scalable=no,
+            // minimum-scale=maximum-scale=1). Para reactivarlo: true + quitar
+            // el LOCK_ZOOM de patch.js.
+            setSupportZoom(false)
+            builtInZoomControls = false
             displayZoomControls = false
             loadWithOverviewMode = true
             useWideViewPort = true
