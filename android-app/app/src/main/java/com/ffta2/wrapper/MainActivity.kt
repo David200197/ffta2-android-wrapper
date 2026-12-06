@@ -16,10 +16,12 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.widget.FrameLayout
 
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private lateinit var gamepad: GamepadOverlay
 
     // ---- Selector de archivos (ROM .nds) ----
     // El WebView NO abre dialogos de archivos por si mismo: le pide a la app
@@ -44,7 +46,29 @@ class MainActivity : Activity() {
             // o debajo del cutout combine con el tema oscuro del juego.
             setBackgroundColor(Color.BLACK)
         }
-        setContentView(webView)
+
+        // Mando virtual: se dibuja ENCIMA del WebView (burbuja flotante +
+        // botones). Los toques que no caen sobre un boton pasan al juego.
+        gamepad = GamepadOverlay(this, webView)
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            addView(
+                gamepad,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        setContentView(root)
 
         with(webView.settings) {
             javaScriptEnabled = true
@@ -153,6 +177,13 @@ class MainActivity : Activity() {
         }
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onPause() {
+        // Si la app pasa a segundo plano con una tecla del mando pulsada,
+        // soltarla para que el personaje no se quede caminando solo.
+        gamepad.releaseAll()
+        super.onPause()
     }
 
     override fun onDestroy() {

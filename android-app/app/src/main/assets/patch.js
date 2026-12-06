@@ -69,7 +69,7 @@
     // Ancho del "monitor" simulado en px CSS. 1280 = justo por encima del
     // breakpoint desktop del juego (80rem). Mas pequeno (p.ej. 1100/1024) =
     // UI mas grande en pantalla, pero cuidado con bajar de ~1000px.
-    DESKTOP_WIDTH: 1280,   // solo con LAYOUT='desktop'
+    DESKTOP_WIDTH: 1920,   // solo con LAYOUT='desktop'
     // Reescribe las @media (pointer:coarse) del CSS del juego para que el
     // motor CSS tambien vea un puntero "no tactil". Sin esto, aunque el
     // viewport sea de 1280px, el CSS aplica el layout movil. Se ignora con
