@@ -1,1 +1,1 @@
-Si te fijas, en mobile, el fondo se ve mas pequenno, quisiera que sea como el desktop, el cual es grande, y se va moviendo a medida que caminas, la idea es tratar de portear la version desktop a la de mobile, haciendo que la version mobile sea igual a la desktop 
+Si te fijas, en mobile, el fondo se ve mas pequenno (donde esta el personaje y el mapa) y los controlles de menu mas grande, quisiera que sea como el desktop, que haga el mismo comportamiendo de la version desktop.  

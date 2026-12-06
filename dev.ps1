@@ -273,6 +273,28 @@ function Cmd-Inspect {
 }
 
 <#
+ shot-html-desktop
+ -----------------
+ Version desktop de shot-html: usa Playwright (web-sandbox\shot-html-desktop.js)
+ en vez de CDP-por-adb. Carga ffta2.dev con patch.js inyectado y vuelca
+ HTML/CSS/JS a .\screenshot\html-desktop-YYYYMMDD-HHMMSS\.
+ Acepta flags de shot-html.js:  .\dev shot-html-desktop --headed
+#>
+function Cmd-ShotHtmlDesktop {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        Fail "No encuentro Node.js. Instala con: winget install OpenJS.NodeJS.LTS"
+    }
+    $script = Join-Path $SandboxDir "shot-html-desktop.js"
+    if (-not (Test-Path $script)) { Fail "No existe $script" }
+    Push-Location $SandboxDir
+    try {
+        if ($Rest -and $Rest.Count -gt 0) { & node shot-html-desktop.js @Rest }
+        else                              { & node shot-html-desktop.js }
+        if ($LASTEXITCODE -ne 0) { Fail "shot-html-desktop.js fallo (codigo $LASTEXITCODE)" }
+    } finally { Pop-Location }
+}
+
+<#
  shot-html
  ---------
  En vez de una foto PNG, captura TODO el contexto del viewport actual del WebView:
@@ -722,5 +744,6 @@ switch ($Command.ToLower()) {
     "pair"       { Cmd-Pair }
     "connect"    { Cmd-Connect }
     "disconnect" { Cmd-Disconnect }
+    "shot-html-desktop" { Cmd-ShotHtmlDesktop }
     default      { Write-Host "Comando desconocido: $Command" -ForegroundColor Red; Cmd-Help; exit 1 }
 }

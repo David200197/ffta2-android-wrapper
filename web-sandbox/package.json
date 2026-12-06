@@ -8,6 +8,7 @@
     "setup": "playwright install chromium",
     "start": "node sandbox.js",
     "shot": "node sandbox.js --shot",
+    "shot-html-desktop": "node shot-html-desktop.js",
     "test": "node test/inject.test.js"
   },
   "engines": { "node": ">=18.3" },
