@@ -16,6 +16,25 @@
 //      blend plus-lighter) -> los FPS se desploman.
 // Itera este archivo desde tu PC: edit -> dev.bat run.
 //
+// -----------------------------------------------------------------------------
+// v4.2.0 — fix de bajones de FPS en gamas de entrada (p.ej. Galaxy A16):
+//   - MAX_DPR 1.5 -> 1.0: 2.25x menos pixeles que con 1.5 (7.9x menos que el
+//     dpr real 2.8125). Al ser pixel-art con image-rendering:pixelated la
+//     perdida visual es minima; si el texto queda muy blando probar 1.25.
+//   - STRIP_BLENDS (nuevo): neutraliza mix-blend-mode. Los 2 canvas con
+//     plus-lighter fuerzan superficies intermedias de compositing en GPUs
+//     moviles con tiles (Mali): de lo mas caro que puede pintar el chip.
+//     Doble mecanismo: regla <style> canvas{...!important} (cubre styles
+//     inline/JS) + reescritura CSSOM de las hojas (cubre wrappers/divs).
+//   - Medidor de FPS: log "FPS: N" cada 5s (primer minuto) y luego cada 30s.
+//     Historial numerico en window.__ffta2Patch.fps. Sirve para A/B de configs.
+//   - Diagnostico de canvas: window.__ffta2Patch.canvasCheck() — ejecutarlo
+//     EN PARTIDA desde la consola de chrome://inspect. Si los ratios
+//     backing/CSS salen ~2.8, el tope dpr NO llego a los canvas (patch
+//     inyectado tarde => el fix de FPS no se esta aplicando).
+//   - FRAME_CAP (nuevo, experimental, OFF): tope de requestAnimationFrame
+//     para dar "30 estables" en vez de 60 con bajones a 15. Ver comentarios.
+//
 // Los logs se ven en:
 //   - chrome://inspect  (con el movil por USB, WebView debugging activo)
 //   - adb logcat -s chromium:I   (o "dev.bat logs-all chromium")
@@ -23,7 +42,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.1.0';
+  const VERSION = '4.2.0';
 
   window.__ffta2Patch = { v: VERSION, at: Date.now() };
 
@@ -68,10 +87,27 @@
     // Tope de devicePixelRatio que ve el juego (FIX de FPS). El juego usa dpr
     // para dimensionar el backing-store de sus canvas y su var CSS --dpr.
     // Con el dpr real 2.8125 renderiza ~8x mas pixeles que en un PC (dpr 1).
-    // 1.5 recorta la carga ~3.5x casi sin perdida visible (es pixel-art con
-    // image-rendering pixelated). Si aun caen los FPS prueba 1.0; para volver
-    // al comportamiento original pon 0 (sin tope).
-    MAX_DPR: 1.5,
+    // v4.2: bajado a 1.0 = 2.25x menos pixeles que 1.5 y 7.9x menos que el
+    // dpr real. Pixel-art + image-rendering:pixelated => perdida minima; si
+    // el texto/HUD se ve muy blando prueba 1.25 (punto intermedio). Valores
+    // previos: 1.5 (v4.1), 0 = sin tope (comportamiento original).
+    MAX_DPR: 1.0,
+    // FIX de GPU (v4.2): neutraliza mix-blend-mode. Cada canvas/elemento con
+    // blend no-normal (los 2 plus-lighter del juego) obliga al compositor a
+    // superficies intermedias: carisimo en GPUs moviles (Mali del A16).
+    // Se hace por dos vias: <style> canvas{mix-blend-mode:normal!important}
+    // (gana a styles inline/JS) y reescritura CSSOM de las hojas (gana a
+    // selectores del juego sobre wrappers). Pierdes el efecto visual (glow
+    // aditivo), ganas FPS de compositing. false = blends originales.
+    STRIP_BLENDS: true,
+    // EXPERIMENTAL (v4.2), OFF por defecto. 30 = limita requestAnimationFrame
+    // a ~30fps: en un movil que no sostiene 60, "30 estables" se siente mejor
+    // que 60 con bajones a 15 (y da el doble de presupuesto por frame al
+    // emulador y al compositor). PELIGRO: si el juego liga su logica interna
+    // a rAF (1 paso de simulacion por frame), correra a media velocidad.
+    // Probar con cuidado y volver a 0 si el juego va "a camara lenta".
+    // 0 = sin limite.
+    FRAME_CAP: 0,
   };
 
   // ===== 0) devicePixelRatio con tope (FIX de FPS) ==========================
@@ -90,6 +126,23 @@
     }
   } else {
     log('devicePixelRatio:', REAL_DPR, '(sin tope)');
+  }
+
+  // ===== 0b) Tope de fps experimental =======================================
+  // Solo si CONFIG.FRAME_CAP > 0. Corre antes que el bundle: envolvemos rAF
+  // para que los callbacks se disparen como mucho cada 1000/FRAME_CAP ms.
+  // Los frames "sobrantes" se re-agendan (no se pierden callbacks).
+  if (CONFIG.FRAME_CAP > 0 && window.requestAnimationFrame) {
+    const minDt = 1000 / CONFIG.FRAME_CAP - 1; // -1ms de tolerancia
+    const origRAF = window.requestAnimationFrame.bind(window);
+    let lastFrame = -1e9;
+    window.requestAnimationFrame = function (cb) {
+      return origRAF(function (t) {
+        if (t - lastFrame >= minDt) { lastFrame = t; cb(t); }
+        else { window.requestAnimationFrame(cb); } // aun no toca: re-agendar
+      });
+    };
+    log('requestAnimationFrame: limitado a ~' + CONFIG.FRAME_CAP + ' fps (experimental)');
   }
 
   // ===== 1) Parche de matchMedia (puerta + UX escritorio) ===================
@@ -148,7 +201,7 @@
   // por su cuenta con el puntero tactil real. Las reescribimos en el CSSOM:
   //   (pointer:coarse) -> (pointer:none)   => falso en el telefono
   //   not (pointer:coarse) pasa a ser verdadero, igual que en un PC.
-  const CSS_FIX = { sheets: 0, rules: 0, scans: 0, ms: 0 };
+  const CSS_FIX = { sheets: 0, rules: 0, scans: 0, ms: 0, blends: 0 };
   const cssActive = CONFIG.DESKTOP_CSS && CONFIG.LAYOUT === 'desktop';
   const ANY_TRUE = '(min-width: 0px)'; // siempre verdadero, en cualquier dispositivo
 
@@ -177,6 +230,18 @@
         if (after !== before) {
           try { rule.media.mediaText = after; CSS_FIX.rules++; } catch (e) { warn('mediaText:', before, e); }
         }
+      }
+      // FIX GPU: mix-blend-mode != normal en cualquier selector de la hoja
+      // (plus-lighter en wrappers/capas). Los canvas en si los cubre la regla
+      // <style> canvas{...!important} del bloque STRIP_BLENDS de abajo.
+      if (CONFIG.STRIP_BLENDS && rule.style) {
+        try {
+          const mb = rule.style.mixBlendMode;
+          if (mb && mb !== 'normal') {
+            rule.style.mixBlendMode = 'normal';
+            CSS_FIX.blends++;
+          }
+        } catch (e) { /* regla protegida: seguir */ }
       }
       if (rule.styleSheet) fixSheet(rule.styleSheet);               // @import
       if (rule.cssRules && rule.cssRules.length) fixRuleList(rule.cssRules); // anidadas
@@ -213,6 +278,21 @@
     CSS_FIX.scans++;
     for (const s of Array.from(document.styleSheets)) fixSheet(s);
     for (const s of (document.adoptedStyleSheets || [])) fixSheet(s);
+  }
+
+  // FIX GPU: regla dura para canvas. !important gana a cualquier style
+  // inline/JS que el juego ponga en el elemento (el CSSOM de arriba no cubre
+  // styles inline). Se inserta YA (document start) para que aplique desde el
+  // primer canvas que cree el juego.
+  if (CONFIG.STRIP_BLENDS) {
+    try {
+      const st = document.createElement('style');
+      st.textContent = 'canvas{mix-blend-mode:normal!important}';
+      (document.head || document.documentElement).appendChild(st);
+      log('blends: canvas con mix-blend-mode neutralizados (regla !important)');
+    } catch (e) {
+      warn('ERROR inyectando regla de blends:', e);
+    }
   }
 
   if (cssActive) {
@@ -308,7 +388,50 @@
   window.addEventListener('orientationchange', schedule);
   window.addEventListener('resize', schedule);
 
-  // ===== 3) Verificacion diferida: ¿aparecio "Play on a PC"? ================
+  // ===== 3) Verificacion diferida: ¿aplicaron los fixes? ====================
+  // Reporte de canvas: ratio backing-store / tam CSS y blend computado.
+  // Si el tope dpr llego a tiempo, el ratio debe ser ~CONFIG.MAX_DPR.
+  // Si sale ~REAL_DPR (2.81 en un A16), el parche se inyecto tarde y el
+  // juego ya habia dimensionado sus canvas: el fix de FPS NO se aplico.
+  function canvasReport() {
+    const cs = document.querySelectorAll('canvas');
+    const n = cs.length;
+    if (!n) return '(sin canvas todavia)';
+    const out = [];
+    for (let i = 0; i < Math.min(n, 12); i++) {
+      const c = cs[i];
+      const r = c.getBoundingClientRect();
+      const ratio = (r.width && c.width) ? +(c.width / r.width).toFixed(2) : 'x';
+      let blend = '';
+      try {
+        const b = getComputedStyle(c).mixBlendMode;
+        if (b && b !== 'normal') blend = '/' + b;
+      } catch (e) { /* sin acceso: omitir */ }
+      out.push(ratio + blend);
+    }
+    return n + ' canvas | ratio backing/CSS' + (CONFIG.STRIP_BLENDS ? ' (y blend si != normal)' : '') + ': [' + out.join(', ') + ']';
+  }
+
+  function checkCanvasDpr() {
+    if (CONFIG.MAX_DPR <= 0) return;
+    const cs = document.querySelectorAll('canvas');
+    let total = 0, capped = 0;
+    for (let i = 0; i < cs.length; i++) {
+      const c = cs[i];
+      const r = c.getBoundingClientRect();
+      if (!r.width || !c.width) continue;
+      total++;
+      if (c.width / r.width <= CONFIG.MAX_DPR + 0.35) capped++;
+    }
+    if (total >= 2 && capped < total / 2) {
+      warn('!!! ' + (total - capped) + '/' + total + ' canvas NO reflejan el tope dpr<=' + CONFIG.MAX_DPR +
+           ' (ratios ~' + REAL_DPR + '): el parche llego tarde y el juego ya dimensiono sus canvas.' +
+           ' El fix de FPS no se esta aplicando. (Confirma con __ffta2Patch.canvasCheck() en partida.)');
+    }
+  }
+
+  window.__ffta2Patch.canvasCheck = canvasReport;
+
   const startedAt = Date.now();
   setTimeout(() => {
     const vp = document.querySelector('meta[name="viewport"]');
@@ -317,11 +440,14 @@
     log('viewport actual:', vp ? vp.getAttribute('content') : '(sin meta viewport)');
     log('inner:', window.innerWidth + 'x' + window.innerHeight,
         '| dpr visto por el juego:', window.devicePixelRatio);
+    log('canvas:', canvasReport());
+    checkCanvasDpr();
     if (cssActive) {
       scanAllSheets();
       const st = cssStatus();
       log('CSS: hojas=' + CSS_FIX.sheets + ' reglas @media reescritas=' + CSS_FIX.rules +
-          ' (' + CSS_FIX.ms.toFixed(1) + 'ms) | pointer:coarse restantes=' + st.left + ' (esperado 0)');
+          ' (' + CSS_FIX.ms.toFixed(1) + 'ms) | pointer:coarse restantes=' + st.left + ' (esperado 0)' +
+          ' | mix-blend-mode neutralizados=' + CSS_FIX.blends);
       if (st.blocked.length) warn('!!! hojas inaccesibles (cross-origin), no se pueden reescribir:', st.blocked.join(', '));
       if (!CSS_FIX.rules) warn('!!! no se reescribio ninguna regla: el CSS movil sigue activo');
     }
@@ -334,7 +460,43 @@
     log('=== patch.js FINALIZADO ===');
   }, 3000);
 
+  // Segunda y tercera pasada de diagnostico (los canvas del juego pueden
+  // aparecer mas tarde, tras login/carga de ROM).
+  [10000, 35000].forEach((ms) => setTimeout(() => {
+    log('canvas(' + ms + 'ms):', canvasReport());
+    checkCanvasDpr();
+  }, ms));
+
+  // ===== 3b) Medidor de FPS (para A/B de configuraciones) ===================
+  // Cuenta frames via rAF. Logea cada 5s durante el primer minuto y luego
+  // cada 30s, con min/avg de la ultima media docena de ventanas. El historial
+  // numerico queda en window.__ffta2Patch.fps (array). Coste ~0.
+  // Con FRAME_CAP activo mide los fps efectivos (los que ve el usuario).
+  (function fpsMeter() {
+    const hist = [];
+    window.__ffta2Patch.fps = hist;
+    let frames = 0, t0 = performance.now(), wins = 0;
+    function loop() {
+      frames++;
+      const now = performance.now();
+      if (now - t0 >= 5000) {
+        const fps = Math.round(frames * 1000 / (now - t0));
+        hist.push(fps);
+        frames = 0; t0 = now; wins++;
+        if (wins <= 12 || wins % 6 === 0) {
+          const last6 = hist.slice(-6);
+          const avg = Math.round(last6.reduce((a, b) => a + b, 0) / last6.length);
+          log('FPS:', fps, '| min/avg (ultimas 6 ventanas):', Math.min.apply(null, last6), '/', avg);
+        }
+      }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  })();
+
   log('patch.js cargado: layout=' + CONFIG.LAYOUT +
       ', css=' + (cssActive ? 'desktop' : 'nativo') + ', pointer=fine, zoom=' + (CONFIG.LOCK_ZOOM ? 'bloqueado' : 'libre') +
-      ', dpr<=' + (CONFIG.MAX_DPR || 'real'));
+      ', dpr<=' + (CONFIG.MAX_DPR || 'real') +
+      ', blends=' + (CONFIG.STRIP_BLENDS ? 'neutralizados' : 'originales') +
+      (CONFIG.FRAME_CAP ? (', frameCap=' + CONFIG.FRAME_CAP + 'fps') : ''));
 })();

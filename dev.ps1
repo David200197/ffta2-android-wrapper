@@ -5,6 +5,8 @@
 
  Sin Node ni patch-server: el parche vive en android-app\app\src\main\assets\patch.js
  y se empaqueta en el APK en cada build. Para iterar: editas ese archivo y "run".
+
+ Extra: el sandbox web (web-sandbox\, Playwright) se levanta con ".\dev sandbox".
 #>
 
 param(
@@ -16,6 +18,7 @@ $ErrorActionPreference = "Stop"
 
 $Root      = $PSScriptRoot
 $AppDir    = Join-Path $Root "android-app"
+$SandboxDir = Join-Path $Root "web-sandbox"
 $Package   = "com.ffta2.wrapper"
 $Activity  = "$Package/.MainActivity"
 $ApkOut    = Join-Path $AppDir "app\build\outputs\apk\debug\app-debug.apk"
@@ -131,6 +134,7 @@ function Cmd-Help {
     restart          Cierra y vuelve a abrir (recarga la pagina)
     logs             Logcat solo de tu app (Ctrl+C para salir)
     logs-all         Logcat completo con filtro opcional:  .\dev logs-all chromium
+    inspect          Abre chrome://inspect/#devices (Chrome/Edge) para depurar el WebView
     shot             Captura de pantalla -> .\screenshot\screenshot-YYYYMMDD-HHMMSS.png
     shot-html        Guarda HTML+CSS+JS del viewport -> .\screenshot\html-YYYYMMDD-HHMMSS\
                      (genera index.html, css/, js/, meta.json Y context.md con todo
@@ -143,6 +147,10 @@ function Cmd-Help {
     pair             Vincula por Wi-Fi (Depuracion inalambrica -> codigo)
     connect IP:PORT  Conecta por Wi-Fi
     disconnect       Desconecta dispositivos Wi-Fi
+
+  Sandbox web (Playwright, web-sandbox\)
+    sandbox          Levanta el sandbox (npm start; hace npm install si falta)
+                     Acepta args para sandbox.js:  .\dev sandbox --shot
 
   Otros
     doctor           Revisa Java, SDK, adb y dispositivo
@@ -242,6 +250,26 @@ function Cmd-Shot {
         Fail "No se pudo guardar la captura (¿esta desbloqueado el telefono?)"
     }
     Say "Guardada en $out" "Green"
+}
+
+<#
+ inspect
+ -------
+ Abre chrome://inspect/#devices en un navegador Chromium (Chrome o Edge).
+ Esa URL es lo que usa DevTools para descubrir el WebView del telefono via adb.
+ No requiere que el telefono este conectado para abrir la pagina, pero si
+ para que aparezca el target del WebView (por eso llamamos a Setup-Env, que
+ deja adb en el PATH de este proceso, y Chrome lo hereda al lanzarse).
+#>
+function Cmd-Inspect {
+    Setup-Env
+    $url = "chrome://inspect/#devices"
+    $esc = [char]27
+    $st  = "$esc\"   # ST (String Terminator) para OSC 8
+    Say "Abre este enlace en Chrome o Edge (Ctrl+Click si no es clickable directo):"
+    # Hipervinculo OSC 8: ESC ] 8 ; ; URL ST TEXTO ESC ] 8 ; ; ST
+    Write-Host "  $esc]8;;$url$st$url$esc]8;;$st"
+    Say "Recuerda: chrome:// solo funciona en navegadores Chromium (Chrome/Edge/Brave/etc.)." "DarkGray"
 }
 
 <#
@@ -606,6 +634,45 @@ function Cmd-ShotHtml {
     Say "Tip: pega context.md a un LLM como contexto para iterar patch.js" "Cyan"
 }
 
+<#
+ sandbox
+ -------
+ Levanta web-sandbox\sandbox.js via npm. Si es la primera vez (no hay
+ node_modules\), corre "npm install" automaticamente. Los argumentos
+ extra se pasan al script:   .\dev sandbox --shot   ->  npm start -- --shot
+                             ->  node sandbox.js --shot
+ Necesitas Node.js en PATH (winget install OpenJS.NodeJS.LTS).
+#>
+function Cmd-Sandbox {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        Fail "No encuentro Node.js. Instala con: winget install OpenJS.NodeJS.LTS"
+    }
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        Fail "No encuentro npm (deberia venir con Node.js)."
+    }
+    if (-not (Test-Path (Join-Path $SandboxDir "package.json"))) {
+        Fail "No existe $SandboxDir\package.json"
+    }
+
+    Push-Location $SandboxDir
+    try {
+        if (-not (Test-Path (Join-Path $SandboxDir "node_modules"))) {
+            Say "node_modules no existe. Corriendo 'npm install' (la primera vez tarda)..." "Yellow"
+            & npm install
+            if ($LASTEXITCODE -ne 0) { Fail "npm install fallo (codigo $LASTEXITCODE)" }
+        }
+
+        if ($Rest -and $Rest.Count -gt 0) {
+            Say "Ejecutando: npm start -- $($Rest -join ' ')" "Cyan"
+            & npm start -- @Rest
+        } else {
+            Say "Ejecutando: npm start" "Cyan"
+            & npm start
+        }
+        if ($LASTEXITCODE -ne 0) { Fail "npm start fallo (codigo $LASTEXITCODE)" }
+    } finally { Pop-Location }
+}
+
 function Cmd-Devices { Setup-Env; & adb devices -l }
 
 function Cmd-Pair {
@@ -646,9 +713,11 @@ switch ($Command.ToLower()) {
     "restart"    { Cmd-Restart }
     "logs"       { Cmd-Logs }
     "logs-all"   { Cmd-LogsAll }
+    "inspect"    { Cmd-Inspect }
     "shot"       { Cmd-Shot }
     "shot-html"  { Cmd-ShotHtml }
     "clear"      { Cmd-Clear }
+    "sandbox"    { Cmd-Sandbox }
     "devices"    { Cmd-Devices }
     "pair"       { Cmd-Pair }
     "connect"    { Cmd-Connect }
