@@ -1,0 +1,1 @@
+Si te fijas, en mobile, el fondo se ve mas pequenno, quisiera que sea como el desktop, el cual es grande, y se va moviendo a medida que caminas, la idea es tratar de portear la version desktop a la de mobile, haciendo que la version mobile sea igual a la desktop 
