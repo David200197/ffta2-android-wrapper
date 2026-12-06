@@ -115,7 +115,7 @@ class GamepadOverlay(
     )
 
     private class Cell(
-        val key: Key,
+        var key: Key,
         val col: Int,
         val row: Int,
         val colSpan: Int = 1,
@@ -132,6 +132,13 @@ class GamepadOverlay(
     private val kS = Key("\u2193", KeyEvent.KEYCODE_S, 31, repeat = true, slide = true)
     private val kD = Key("\u2192", KeyEvent.KEYCODE_D, 32, repeat = true, slide = true)
     private val kRClick = Key("R-Click", 0, 0, rightClick = true)
+
+    // Modo MODERNO: flechas del teclado para moverse, W = esperar.
+    private val kUp = Key("\u2191", KeyEvent.KEYCODE_DPAD_UP, 103, repeat = true, slide = true)
+    private val kLeft = Key("\u2190", KeyEvent.KEYCODE_DPAD_LEFT, 105, repeat = true, slide = true)
+    private val kDown = Key("\u2193", KeyEvent.KEYCODE_DPAD_DOWN, 108, repeat = true, slide = true)
+    private val kRight = Key("\u2192", KeyEvent.KEYCODE_DPAD_RIGHT, 106, repeat = true, slide = true)
+    private val kWait = Key("W", KeyEvent.KEYCODE_W, 17)
 
     // 1..9: KEYCODE_1 = KEYCODE_0 + 1 ; scancode de "1" = 2 ... "9" = 10
     private val digits: List<Key> = (1..9).map { n ->
@@ -196,13 +203,17 @@ class GamepadOverlay(
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
+    // Celdas de la cruz izquierda. Su tecla cambia segun el modo (clasico/moderno).
+    private val cQ = Cell(kQ, 0, 0)
+    private val cUp = Cell(kW, 1, 0)
+    private val cWait = Cell(kE, 2, 0)
+    private val cLeft = Cell(kA, 0, 1)
+    private val cRight = Cell(kD, 2, 1)
+    private val cDown = Cell(kS, 1, 2)
+
     private val leftPad = PadView(
         3, 3, allowSlide = true,
-        cells = listOf(
-            Cell(kQ, 0, 0), Cell(kW, 1, 0), Cell(kE, 2, 0),
-            Cell(kA, 0, 1), Cell(kD, 2, 1),
-            Cell(kS, 1, 2)
-        )
+        cells = listOf(cQ, cUp, cWait, cLeft, cRight, cDown)
     )
 
     private val rightPad = PadView(
@@ -213,9 +224,14 @@ class GamepadOverlay(
 
     private val escPad = PadView(1, 1, allowSlide = false, cells = listOf(Cell(kEsc, 0, 0)))
     private val closeBtn = CloseButton()
+    private val modeSwitch = ModeSwitch()
     private val bubble = Bubble()
 
-    private val controls: List<View> = listOf(leftPad, rightPad, escPad, closeBtn)
+    private val controls: List<View> = listOf(leftPad, rightPad, escPad, closeBtn, modeSwitch)
+
+    /** false = CLASICO (WASD, esperar = E) ; true = MODERNO (flechas, esperar = W). */
+    private var modern = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        .getBoolean("modern", false)
 
     var isGamepadOn = false
         private set
@@ -232,10 +248,34 @@ class GamepadOverlay(
         addView(rightPad, LayoutParams(wrap, wrap))
         addView(escPad, LayoutParams(wrap, wrap))
         addView(closeBtn, LayoutParams(dp(CLOSE_DP).toInt(), dp(CLOSE_DP).toInt()))
+        addView(modeSwitch, LayoutParams(dp(150f).toInt(), dp(30f).toInt()))
         addView(bubble, LayoutParams(dp(BUBBLE_DP).toInt(), dp(BUBBLE_DP).toInt()))
 
         controls.forEach { it.visibility = GONE }
+        applyMode()
         applyMargins()
+    }
+
+    // ---- Modo clasico / moderno ----
+
+    private fun applyMode() {
+        cUp.key = if (modern) kUp else kW
+        cLeft.key = if (modern) kLeft else kA
+        cDown.key = if (modern) kDown else kS
+        cRight.key = if (modern) kRight else kD
+        cWait.key = if (modern) kWait else kE
+        leftPad.invalidate()
+        modeSwitch.invalidate()
+    }
+
+    private fun setModern(value: Boolean) {
+        if (value == modern) return
+        leftPad.cancelAll()          // soltar lo que estuviera pulsado con las teclas del modo anterior
+        modern = value
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("modern", value).apply()
+        applyMode()
+        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
     // ---- Margenes (respetan notch / cutout lateral + curva del telefono) ----
@@ -260,6 +300,11 @@ class GamepadOverlay(
             gravity = Gravity.BOTTOM or Gravity.START
             leftMargin = edge + insetL
             bottomMargin = bottom
+        }
+        (modeSwitch.layoutParams as LayoutParams).apply {
+            gravity = Gravity.BOTTOM or Gravity.START
+            leftMargin = edge + insetL
+            bottomMargin = bottom + (3 * dp(CELL_DP) + 2 * dp(GAP_DP) + dp(8f)).toInt()
         }
         (rightPad.layoutParams as LayoutParams).apply {
             gravity = Gravity.BOTTOM or Gravity.END
@@ -433,6 +478,50 @@ class GamepadOverlay(
                 .putFloat("side", if (toLeft) 0f else 1f)
                 .putFloat("fy", (ty / span).coerceIn(0f, 1f))
                 .apply()
+        }
+    }
+
+    // ======================================================================
+    // Switch Clasico / Moderno
+    // ======================================================================
+
+    private inner class ModeSwitch : View(context) {
+        private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(175, 12, 18, 34) }
+        private val sel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 95, 150, 255) }
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1.5f)
+            color = Color.argb(200, 150, 185, 255)
+        }
+        private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = dp(12f)
+        }
+
+        override fun onDraw(c: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val r = h / 2f
+            val m = dp(2.5f)
+            val half = w / 2f
+            val outer = RectF(0f, 0f, w, h)
+            c.drawRoundRect(outer, r, r, bg)
+            val selRect = if (modern) RectF(half, m, w - m, h - m) else RectF(m, m, half, h - m)
+            c.drawRoundRect(selRect, r - m, r - m, sel)
+            c.drawRoundRect(outer, r, r, ring)
+            val ty = h / 2f - (txt.descent() + txt.ascent()) / 2f
+            c.drawText("Cl\u00e1sico", half / 2f, ty, txt)
+            c.drawText("Moderno", half + half / 2f, ty, txt)
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> parent?.requestDisallowInterceptTouchEvent(true)
+                MotionEvent.ACTION_UP -> setModern(e.x >= width / 2f)
+            }
+            return true
         }
     }
 
