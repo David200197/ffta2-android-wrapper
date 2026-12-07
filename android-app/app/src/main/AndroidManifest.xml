@@ -12,6 +12,16 @@
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
 
+        <!-- FIX RECURSOS (v4.3.2): Safe Browsing OFF para TODOS los WebView de
+             la app. Es la via oficial documentada (equivale al toggle de
+             WebSettings.setSafeBrowsingEnabled(false), que exige API 27, pero
+             sin guard de version y sin tocar Kotlin). Ahorra RAM/CPU del
+             proceso de Chromium: el juego solo habla con ffta2.dev y Discord
+             (OAuth) y el usuario no navega, asi que la proteccion sobra. -->
+        <meta-data
+            android:name="android.webkit.WebView.EnableSafeBrowsing"
+            android:value="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -23,4 +33,4 @@
             </intent-filter>
         </activity>
     </application>
-</manifest>
+</manifest>

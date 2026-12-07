@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -17,6 +18,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
+import kotlin.system.exitProcess
 
 class MainActivity : Activity() {
 
@@ -34,10 +36,31 @@ class MainActivity : Activity() {
         private const val REQ_FILE_CHOOSER = 1001
     }
 
+    // true cuando el WebView ya fue destruido (onDestroy / closeGame):
+    // a partir de ahi, cualquier llamada al WebView lanzaria IllegalStateException.
+    private var webViewDead = false
+
+    // true solo entre onRenderProcessGone() y el onStop() de ESTA instancia:
+    // evita que el "minimizar = cerrar" interprete un recreate() interno
+    // (renderer muerto) como una salida del juego. Es de INSTANCIA y no
+    // estatico a proposito: durante un recreate() puede llegar a ejecutarse
+    // el onCreate de la Activity nueva ANTES que el onStop de la vieja, y un
+    // flag estatico se resetearia demasiado pronto (la vieja veria false y
+    // cerraria la app en vez de relanzarse). Cada instancia solo se mira a si
+    // misma y el orden real del recreate() da igual.
+    private var isRelaunching = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setupWindow()
+
+        // NOTA (v4.3.2): Safe Browsing se desactiva via Manifest (ver
+        // AndroidManifest.xml: meta-data "android.webkit.WebView.EnableSafeBrowsing").
+        // NO meter aqui una llamada WebView.setSafeBrowsingEnabled(...): ese
+        // metodo estatico NO EXISTE en android.webkit.WebView (el toggle real
+        // es de instancia en WebSettings, API 27+) y NO COMPILA
+        // ("Unresolved reference" — bug de la v4.3.1, corregido aqui).
 
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
@@ -148,8 +171,18 @@ class MainActivity : Activity() {
         //     y que Android recreara la Activity);
         //  2) solo después cargar / restaurar.
         val client = PatchWebViewClient(this) {
-            // Render process muerto (poca RAM): recrear la Activity.
-            runOnUiThread { recreate() }
+            // Render process muerto (poca RAM). OJO: si el selector de ROM esta
+            // abierto en ese momento, recrear encima romperia el callback (el
+            // resultado llegaria a un WebView destruido): en ese caso la partida
+            // ya esta perdida y cerramos limpio.
+            runOnUiThread {
+                if (pendingFileCallback != null) {
+                    closeGame()
+                } else {
+                    isRelaunching = true
+                    recreate()
+                }
+            }
         }
         client.documentStartActive = PatchWebViewClient.installDocumentStartScript(webView, this)
         webView.webViewClient = client
@@ -189,18 +222,92 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Reanuda el render/JS del WebView congelado en onPause(). Es un no-op
+        // seguro si nunca se llego a pausar (primer arranque, Activity nueva).
+        if (!webViewDead) webView.onResume()
+    }
+
     override fun onPause() {
         // Si la app pasa a segundo plano con una tecla del mando pulsada,
         // soltarla para que el personaje no se quede caminando solo.
         gamepad.releaseAll()
+
+        // Congela el render/JS del WebView mientras la Activity no este en
+        // primer plano. Con la semantica "minimizar = cerrar" (v4.3.1) esto ya
+        // NO es el ahorro principal (al minimizar se destruye todo en onStop),
+        // pero sigue siendo util para las pausas que NO cierran el juego:
+        //   - el selector de ROM abierto encima (el juego queda congelado y no
+        //     quema CPU mientras buscas tu .nds),
+        //   - el recreate() por renderer muerto.
+        if (!webViewDead) webView.onPause()
         super.onPause()
+    }
+
+    // ======================================================================
+    // "MINIMIZAR = CERRAR EL JUEGO" (v4.3.1)
+    //
+    // Decisión de diseño: cualquier salida de la app (Home, recientes, abrir
+    // otra app, bloquear pantalla...) se trata como CIERRE del juego:
+    //   - onStop() cierra la Activity;
+    //   - onDestroy() destruye el WebView (Chromium tumba su proceso renderer
+    //     y libera TODA la RAM del juego al instante, sin esperar al LMK) y
+    //     mata el proceso (0 bytes de RAM cacheada: el firewall/VPN deja de
+    //     ser candidato a ser matado por falta de memoria);
+    //   - al reabrir, la app arranca DE CERO (cold start). La sesión de Discord
+    //     vive en cookies de disco, asi que el login persiste; solo se recarga
+    //     la pagina, como abrir el juego en el PC de nuevo.
+    //
+    // Excepciones (NO es salir del juego):
+    //   - isFinishing: ya se esta cerrando (back / closeGame) -> onDestroy.
+    //   - pendingFileCallback != null: el selector de ROM (.nds) abre otra
+    //     Activity ENCIMA; al volver seguimos en la partida.
+    //   - isRelaunching: recreate() interno por render process muerto.
+    // ======================================================================
+    override fun onStop() {
+        super.onStop()
+        if (isFinishing) return
+        if (pendingFileCallback != null) return
+        if (isRelaunching) {
+            isRelaunching = false
+            return
+        }
+        closeGame()
+    }
+
+    /** Cierre total de la app: Activity fuera (y de recents) + proceso muerto en onDestroy. */
+    private fun closeGame() {
+        if (isFinishing) return
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
+        finishAndRemoveTask()
     }
 
     override fun onDestroy() {
         // Si la app muere con un dialogo abierto, liberar el callback.
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
+
+        // Destruir el WebView (regla: quitarlo del arbol de vistas ANTES de
+        // destroy()). Esto tumba los procesos de Chromium asociados y libera
+        // TODA la RAM del juego inmediatamente (canvas, texturas, heap de V8).
+        if (::webView.isInitialized && !webViewDead) {
+            webViewDead = true
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        }
+
         super.onDestroy()
+
+        // Muerte total del proceso al CERRAR (solo si isFinishing: NO en el
+        // recreate() por renderer muerto). Sin proceso cacheado ocupando RAM,
+        // el telefono recupera todo el margen de memoria y el firewall deja de
+        // ser blanco del LMK. Cookies (sesion Discord) y preferencias ya estan
+        // persistidas en disco: al reabrir, todo intacto.
+        if (isFinishing) {
+            exitProcess(0)
+        }
     }
 
     // Edge-to-edge: dibujar bajo cutout + barras, barras transparentes
@@ -263,11 +370,13 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        // Solo para el recreate() por renderer muerto: guardar estado del WebView
+        // vivo. Tras closeGame()/onDestroy ya no tiene sentido (y petaria).
+        if (::webView.isInitialized && !webViewDead) webView.saveState(outState)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+        if (!webViewDead && webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
 }
