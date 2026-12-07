@@ -4,108 +4,158 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
+/**
+ * Inyección de patch.js en ffta2.dev.
+ *
+ * CAPA 1 (principal, ~100% fiable): WebViewCompat.addDocumentStartJavaScript.
+ *   Se registra UNA vez por WebView (ver [installDocumentStartScript]) y el motor
+ *   la ejecuta en CADA documento nuevo del origen, antes de cualquier script de
+ *   la página: primer arranque, reload, volver de segundo plano, restoreState,
+ *   documento servido por service worker / cache / bfcache, redirects, etc.
+ *   El HTML ya no se descarga ni se reescribe en Kotlin.
+ *
+ * CAPA 2 (WebView antiguo sin DOCUMENT_START_SCRIPT): se mantiene el método
+ *   anterior (interceptar el HTML principal e inyectarlo tras <head>).
+ *
+ * CAPA 3 (red de seguridad, siempre): al terminar la carga se comprueba el flag
+ *   window.__ffta2Patch y, si falta, se ejecuta el parche tarde.
+ */
 class PatchWebViewClient(
-    private val context: Context
+    context: Context,
+    private val onRenderProcessGone: () -> Unit = {}
 ) : WebViewClient() {
+
+    private val appContext = context.applicationContext
 
     companion object {
         private const val TAG = "PatchWV"
-        private const val ASSET_PATCH = "patch.js"
+        private const val ASSET_MIN = "patch.min.js"
+        private const val ASSET_SRC = "patch.js"
 
-        // UA que usamos tanto en MainActivity (WebSettings) como aquí,
-        // para no tocar WebView.getSettings() desde el hilo de background.
+        // Orígenes donde corre el patch (sin path, sin barra final).
+        private val ORIGIN_RULES = setOf("https://ffta2.dev", "https://*.ffta2.dev")
+
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
         private const val MINIMAL_FALLBACK =
-            "(function(){window.__ffta2Patch={v:'fallback',at:Date.now()};" +
+            "(function(){if(window.__ffta2Patch)return;window.__ffta2Patch={v:'fallback',at:Date.now()};" +
             "var r=window.matchMedia.bind(window);" +
             "window.matchMedia=function(q){var m=r(q);" +
             "if(/\\(\\s*pointer\\s*:\\s*coarse\\s*\\)/.test(q))" +
             "try{Object.defineProperty(m,'matches',{get:function(){return /(\\(\\s*pointer\\s*:\\s*fine\\s*\\))/.test(q)},configurable:true})}catch(e){}" +
             "return m};console.warn('[ffta2-wrapper] patch.js no encontrado en assets; fallback minimo')})();"
-    }
 
-    // ------------------------------------------------------------------
-    // CAPA 1: inyección temprana (antes del bundle del juego).
-    // Intercepta CUALQUIER documento principal de ffta2.dev, no solo "/".
-    // Así un reload sobre una subruta del SPA o sobre /auth/discord/callback
-    // también recibe el patch.
-    // ------------------------------------------------------------------
-    override fun shouldInterceptRequest(
-        view: WebView?,
-        request: WebResourceRequest?
-    ): WebResourceResponse? {
-        val req = request ?: return null
+        @Volatile private var cachedPatch: String? = null
 
-        // Solo la navegación principal (nada de iframes/recursos)
-        if (!req.isForMainFrame) return null
-
-        val uri = req.url ?: return null
-        val host = uri.host ?: return null
-
-        // Solo ffta2.dev (cualquier subdominio, por si acaso)
-        if (!host.equals("ffta2.dev", true) && !host.endsWith(".ffta2.dev", true)) {
-            return null
+        /** Lee el patch UNA vez (prefiere el minificado) y lo cachea en memoria. */
+        fun loadPatch(context: Context): String {
+            cachedPatch?.let { return it }
+            synchronized(this) {
+                cachedPatch?.let { return it }
+                val text = readAsset(context, ASSET_MIN)
+                    ?: readAsset(context, ASSET_SRC)
+                    ?: run {
+                        Log.e(TAG, "no hay assets/$ASSET_MIN ni assets/$ASSET_SRC, uso fallback")
+                        MINIMAL_FALLBACK
+                    }
+                cachedPatch = text
+                return text
+            }
         }
 
-        // Solo GET: reenviar un POST perdería el body
-        if (!req.method.equals("GET", true)) {
-            Log.i(TAG, "▶ NO interceptar (método ${req.method}): $uri")
-            return null
-        }
-
-        Log.i(TAG, "▶ intercepting main frame: $uri")
-
-        return try {
-            val resp = fetchAndPatch(uri.toString())
-            Log.i(
-                TAG,
-                if (resp == null) "◀ null (deja pasar original)"
-                else "◀ HTML parcheado OK"
-            )
-            resp
+        private fun readAsset(context: Context, name: String): String? = try {
+            context.applicationContext.assets.open(name)
+                .bufferedReader(Charsets.UTF_8).use { it.readText() }
         } catch (e: Throwable) {
-            Log.e(TAG, "✖ intercept FALLÓ, cae al original", e)
             null
         }
-    }
 
-    // ------------------------------------------------------------------
-    // CAPA 2: red de seguridad tras la carga.
-    // Si el documento se sirvió desde cache/service worker, el interceptor
-    // puede no haber corrido. Al terminar la carga, comprobamos el flag
-    // window.__ffta2Patch y, si falta, ejecutamos el patch ahora.
-    // Corriendo tarde el viewport se corrige igual; la puerta matchMedia
-    // ya se evaluó, pero este fallback es mejor que quedarse sin nada.
-    // ------------------------------------------------------------------
-    override fun onPageFinished(view: WebView?, url: String?) {
-        super.onPageFinished(view, url)
-        val v = view ?: return
-        val current = v.url ?: return
-        val host = Uri.parse(current).host ?: return
-        if (!host.equals("ffta2.dev", true) && !host.endsWith(".ffta2.dev", true)) return
-
-        val patch = readFromAssets()
-        val js = "if(window.__ffta2Patch){'already'}else{(function(){\n$patch\n})();'late-injected'}"
-        v.evaluateJavascript(js) { r ->
-            if (r != "\"already\"") {
-                Log.w(TAG, "⚠ patch no estaba presente tras la carga ($r). Se re-inyectó tarde.")
+        /**
+         * Registra el patch como document-start script. LLAMAR ANTES de loadUrl()
+         * y de restoreState(). Devuelve true si el WebView lo soporta.
+         */
+        fun installDocumentStartScript(webView: WebView, context: Context): Boolean {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                Log.w(TAG, "DOCUMENT_START_SCRIPT no soportado: uso interceptor de HTML")
+                return false
+            }
+            return try {
+                WebViewCompat.addDocumentStartJavaScript(webView, loadPatch(context), ORIGIN_RULES)
+                Log.i(TAG, "document-start script registrado para $ORIGIN_RULES")
+                true
+            } catch (e: Throwable) {
+                Log.e(TAG, "addDocumentStartJavaScript falló, uso interceptor de HTML", e)
+                false
             }
         }
     }
 
-    // ⚠️ Este método corre en un hilo de background.
-    // NO tocar view.settings ni ningún API de WebView desde aquí.
+    /** true = el patch lo inyecta el motor (CAPA 1); false = hay que reescribir el HTML (CAPA 2). */
+    var documentStartActive: Boolean = false
+
+    private fun isFfta2Host(host: String?): Boolean =
+        host != null && (host.equals("ffta2.dev", true) || host.endsWith(".ffta2.dev", true))
+
+    // ---------------- CAPA 2: solo si NO hay document-start script ----------------
+    override fun shouldInterceptRequest(
+        view: WebView?,
+        request: WebResourceRequest?
+    ): WebResourceResponse? {
+        if (documentStartActive) return null           // el motor ya inyecta; no tocar la red
+        val req = request ?: return null
+        if (!req.isForMainFrame) return null
+        val uri = req.url ?: return null
+        if (!isFfta2Host(uri.host)) return null
+        if (!req.method.equals("GET", true)) return null
+
+        return try {
+            fetchAndPatch(uri.toString())
+        } catch (e: Throwable) {
+            Log.e(TAG, "✖ intercept FALLÓ, cae al original (la CAPA 3 lo parcheará tarde)", e)
+            null
+        }
+    }
+
+    // ---------------- CAPA 3: red de seguridad ----------------
+    override fun onPageFinished(view: WebView?, url: String?) {
+        super.onPageFinished(view, url)
+        val v = view ?: return
+        val host = Uri.parse(v.url ?: return).host
+        if (!isFfta2Host(host)) return
+
+        val patch = loadPatch(appContext)
+        // El patch es idempotente (flag window.__ffta2Patch), pero comprobamos antes
+        // para no reejecutar ni escribir logs de más.
+        val js = "if(window.__ffta2Patch){'already'}else{(function(){\n$patch\n})();'late-injected'}"
+        v.evaluateJavascript(js) { r ->
+            if (r != "\"already\"") {
+                Log.w(TAG, "⚠ patch ausente tras la carga ($r): re-inyectado tarde. documentStart=$documentStartActive")
+            }
+        }
+    }
+
+    // El render process puede morir al volver de segundo plano (poca RAM).
+    // Sin esto, Android mata TODA la app; así recreamos la Activity limpia.
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+        Log.e(TAG, "render process gone (crash=${detail?.didCrash()}): recreando")
+        onRenderProcessGone()
+        return true
+    }
+
+    // ⚠️ Hilo de background: NO tocar APIs de WebView.
     private fun fetchAndPatch(url: String): WebResourceResponse? {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -120,47 +170,25 @@ class PatchWebViewClient(
 
         val code = conn.responseCode
         val contentType = conn.contentType ?: "(none)"
-        Log.i(TAG, "GET $url -> $code, ct=$contentType")
         if (code !in 200..299) return null
         if (!contentType.contains("text/html", ignoreCase = true)) return null
 
         var charset = "utf-8"
-        val cs = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE)
-            .find(contentType)?.groupValues?.get(1)
+        val cs = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE).find(contentType)?.groupValues?.get(1)
         if (!cs.isNullOrEmpty()) charset = cs
 
-        var html: String
-        conn.inputStream.use { ins ->
-            html = ins.bufferedReader(charset(charset)).readText()
-        }
-        Log.i(TAG, "HTML descargado: ${html.length} chars")
+        val html = conn.inputStream.use { it.bufferedReader(charset(charset)).readText() }
 
-        val patch = readFromAssets()
-        Log.i(TAG, "patch.js: ${patch.length} chars")
-        val inject = "<script>\n$patch\n</script>"
-
-        val headRegex = Regex("(<head[^>]*>)", RegexOption.IGNORE_CASE)
-        val injected = if (headRegex.containsMatchIn(html)) {
-            // Variante LAMBDA: no interpreta $ ni ${...} como grupos de regex.
-            headRegex.replace(html) { m -> m.value + inject }
+        val inject = "<script>\n${loadPatch(appContext)}\n</script>"
+        // Solo la PRIMERA aparición de <head>. Regex.replaceFirst no tiene variante
+        // con lambda (y su String interpreta $), así que se corta por índices.
+        val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
+        val injected = if (headMatch != null) {
+            val end = headMatch.range.last + 1
+            html.substring(0, end) + inject + html.substring(end)
         } else {
-            Log.w(TAG, "no se encontró <head>, prepend del patch")
             inject + html
         }
-        Log.i(TAG, "HTML inyectado: ${injected.length} chars")
-
-        val bytes = injected.toByteArray(Charsets.UTF_8)
-
-        // ⚠️ mimeType = SOLO "text/html". El charset va en el segundo parámetro.
-        return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(bytes))
-    }
-
-    private fun readFromAssets(): String = try {
-        context.assets.open(ASSET_PATCH)
-            .bufferedReader(Charsets.UTF_8)
-            .use { it.readText() }
-    } catch (e: Throwable) {
-        Log.e(TAG, "no se pudo leer assets/$ASSET_PATCH, uso fallback", e)
-        MINIMAL_FALLBACK
+        return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8)))
     }
 }

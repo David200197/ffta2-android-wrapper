@@ -3,8 +3,9 @@
  Ponlo en la raiz del proyecto (junto a android-app\).
  Uso:  .\dev.ps1 <comando>      o      dev <comando>   (via dev.bat)
 
- Sin Node ni patch-server: el parche vive en android-app\app\src\main\assets\patch.js
- y se empaqueta en el APK en cada build. Para iterar: editas ese archivo y "run".
+ El parche vive en android-app\app\src\main\assets\patch.js y se MINIFICA a
+ patch.min.js (el que carga la app) automaticamente antes de cada build/install/run
+ (necesita Node.js; ver "minify"). Para iterar: editas patch.js y "run".
 
  Extra: el sandbox web (web-sandbox\, Playwright) se levanta con ".\dev sandbox".
 #>
@@ -87,6 +88,31 @@ function Setup-Env {
     }
 }
 
+# Minifica assets\patch.js -> assets\patch.min.js (web-sandbox\minify.js + esbuild).
+# Hace "npm install" solo si falta node_modules o esbuild.
+function Invoke-Minify {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        Fail "No encuentro Node.js (necesario para minificar patch.js). Instala con: winget install OpenJS.NodeJS.LTS"
+    }
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        Fail "No encuentro npm (deberia venir con Node.js)."
+    }
+    if (-not (Test-Path (Join-Path $SandboxDir "minify.js"))) {
+        Fail "No existe $SandboxDir\minify.js"
+    }
+    Push-Location $SandboxDir
+    try {
+        if (-not (Test-Path (Join-Path $SandboxDir "node_modules\esbuild"))) {
+            Say "esbuild no instalado. Corriendo 'npm install' (la primera vez tarda)..." "Yellow"
+            & npm install
+            if ($LASTEXITCODE -ne 0) { Fail "npm install fallo (codigo $LASTEXITCODE)" }
+        }
+        Say "Minificando patch.js..."
+        & node minify.js
+        if ($LASTEXITCODE -ne 0) { Fail "minify fallo (codigo $LASTEXITCODE)" }
+    } finally { Pop-Location }
+}
+
 function Gradle {
     param([string[]]$GradleArgs)
     $gw = Join-Path $AppDir "gradlew.bat"
@@ -94,6 +120,12 @@ function Gradle {
     $jar = Join-Path $AppDir "gradle\wrapper\gradle-wrapper.jar"
     if (-not (Test-Path $jar)) {
         Fail "Falta gradle\wrapper\gradle-wrapper.jar. Regeneralo con: cd android-app; gradle wrapper (o copialo de otra maquina)"
+    }
+    # Cualquier tarea que empaquete/instale el APK (assemble*, install*, bundle*)
+    # minifica antes patch.js -> patch.min.js. Punto unico: build, release, install,
+    # run y apk pasan todos por aqui.
+    if ($GradleArgs | Where-Object { $_ -match '^(assemble|install|bundle)' }) {
+        Invoke-Minify
     }
     Push-Location $AppDir
     try {
@@ -117,7 +149,7 @@ function Require-Device {
 function Cmd-Help {
 @"
 
-  dev - ffta2-android-wrapper   (solo Kotlin, sin Node)
+  dev - ffta2-android-wrapper   (Kotlin + minify de patch.js con Node)
 
   Compilar / instalar
     run              Compila + instala + abre la app en el telefono   (el de todos los dias)
@@ -126,6 +158,8 @@ function Cmd-Help {
     release          Compila APK release
     apk              Compila y copia el APK a .\apk\ffta2-debug.apk
     clean            gradlew clean
+    minify           Minifica patch.js -> patch.min.js (se ejecuta solo antes de
+                     run / build / install / release / apk)
     uninstall        Desinstala la app del telefono
 
   App en el telefono
@@ -157,7 +191,7 @@ function Cmd-Help {
     help             Esta ayuda
 
   Iterar el parche:
-    edita  android-app\app\src\main\assets\patch.js  y ejecuta  .\dev run
+    edita  android-app\app\src\main\assets\patch.js  y ejecuta  .\dev run  (minifica solo)
 
 "@ | Write-Host
 }
@@ -695,6 +729,8 @@ function Cmd-Sandbox {
     } finally { Pop-Location }
 }
 
+function Cmd-Minify { Invoke-Minify }
+
 function Cmd-Devices { Setup-Env; & adb devices -l }
 
 function Cmd-Pair {
@@ -739,6 +775,7 @@ switch ($Command.ToLower()) {
     "shot"       { Cmd-Shot }
     "shot-html"  { Cmd-ShotHtml }
     "clear"      { Cmd-Clear }
+    "minify"     { Cmd-Minify }
     "sandbox"    { Cmd-Sandbox }
     "devices"    { Cmd-Devices }
     "pair"       { Cmd-Pair }

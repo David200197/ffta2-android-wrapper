@@ -141,11 +141,21 @@ class MainActivity : Activity() {
             }
         }
 
-        if (savedInstanceState == null) {
-            startLoading()
-        } else {
-            webView.restoreState(savedInstanceState)
+        // ORDEN IMPORTANTE (fix de la inyección intermitente):
+        //  1) registrar el document-start script y el cliente SIEMPRE, también al
+        //     restaurar la Activity (antes, con savedInstanceState != null el
+        //     WebView quedaba SIN PatchWebViewClient -> sin patch tras minimizar
+        //     y que Android recreara la Activity);
+        //  2) solo después cargar / restaurar.
+        val client = PatchWebViewClient(this) {
+            // Render process muerto (poca RAM): recrear la Activity.
+            runOnUiThread { recreate() }
         }
+        client.documentStartActive = PatchWebViewClient.installDocumentStartScript(webView, this)
+        webView.webViewClient = client
+
+        val restored = savedInstanceState != null && webView.restoreState(savedInstanceState) != null
+        if (!restored) webView.loadUrl(TARGET)
 
         // Oculta las barras en cuanto el decorView este attachado.
         window.decorView.post { hideSystemBars() }
@@ -249,11 +259,6 @@ class MainActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         // Re-ocultar tras dialogos, rotacion, volver de segundo plano, etc.
         if (hasFocus) hideSystemBars()
-    }
-
-    private fun startLoading() {
-        webView.webViewClient = PatchWebViewClient(this)
-        if (webView.url == null) webView.loadUrl(TARGET)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

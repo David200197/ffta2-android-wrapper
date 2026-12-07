@@ -9,8 +9,16 @@
     "start": "node sandbox.js",
     "shot": "node sandbox.js --shot",
     "shot-html-desktop": "node shot-html-desktop.js",
-    "test": "node test/inject.test.js"
+    "test": "node test/inject.test.js",
+    "minify": "node minify.js"
   },
-  "engines": { "node": ">=18.3" },
-  "dependencies": { "playwright": "^1.49.0" }
+  "engines": {
+    "node": ">=18.3"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.21.0"
+  }
 }

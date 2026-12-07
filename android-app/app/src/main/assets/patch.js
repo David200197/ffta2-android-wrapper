@@ -1,4 +1,4 @@
-// patch.js — inyectado por la app Android (PatchWebViewClient) en ffta2.dev
+// patch.js — inyectado por la app Android (PatchWebViewClient / document-start) en ffta2.dev
 // ANTES de que cargue el bundle del juego. Sirve para:
 //   1) Derribar la puerta "Play on a PC" (matchMedia pointer:coarse -> false).
 //   2) Que el juego se vea EXACTAMENTE como en escritorio:
@@ -42,8 +42,11 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.2.0';
+  const VERSION = '4.2.1';
 
+  // Idempotente: si ya corrio en este documento (document-start + red de
+  // seguridad + fallback HTML), no se ejecuta dos veces.
+  if (window.__ffta2Patch) return;
   window.__ffta2Patch = { v: VERSION, at: Date.now() };
 
   // ===== LOG ================================================================
@@ -57,6 +60,18 @@
   log('URL:', location.href);
   log('UA :', navigator.userAgent);
   log('device:', (window.screen && (screen.width + 'x' + screen.height)) || 'N/A');
+
+  // ===== DOM-ready helpers (document-start) ================================
+  // Con addDocumentStartJavaScript el script corre ANTES de que exista <html>:
+  // document.documentElement / document.head pueden ser null. Este helper
+  // espera a que el parser cree el nodo raiz y entonces ejecuta fn.
+  function whenRoot(fn) {
+    if (document.documentElement) { fn(document.documentElement); return; }
+    const o = new MutationObserver(() => {
+      if (document.documentElement) { o.disconnect(); fn(document.documentElement); }
+    });
+    o.observe(document, { childList: true });
+  }
 
   // ===== CONFIG =============================================================
   const CONFIG = {
@@ -285,14 +300,16 @@
   // styles inline). Se inserta YA (document start) para que aplique desde el
   // primer canvas que cree el juego.
   if (CONFIG.STRIP_BLENDS) {
-    try {
-      const st = document.createElement('style');
-      st.textContent = 'canvas{mix-blend-mode:normal!important}';
-      (document.head || document.documentElement).appendChild(st);
-      log('blends: canvas con mix-blend-mode neutralizados (regla !important)');
-    } catch (e) {
-      warn('ERROR inyectando regla de blends:', e);
-    }
+    whenRoot((root) => {
+      try {
+        const st = document.createElement('style');
+        st.textContent = 'canvas{mix-blend-mode:normal!important}';
+        (document.head || root).appendChild(st);
+        log('blends: canvas con mix-blend-mode neutralizados (regla !important)');
+      } catch (e) {
+        warn('ERROR inyectando regla de blends:', e);
+      }
+    });
   }
 
   if (cssActive) {
@@ -303,11 +320,13 @@
       if (t && t.tagName === 'LINK' && t.sheet) fixSheet(t.sheet);
     }, true);
     // <style> inline anadidos a <head>
-    new MutationObserver((muts) => {
+    const styleObs = new MutationObserver((muts) => {
       for (const m of muts) for (const n of m.addedNodes) {
         if (n.nodeType === 1 && n.tagName === 'STYLE' && n.sheet) fixSheet(n.sheet);
       }
-    }).observe(document.head || document.documentElement, { childList: true });
+    });
+    // subtree: en document-start <head> aun no existe; observamos desde la raiz.
+    whenRoot((root) => styleObs.observe(root, { childList: true, subtree: true }));
     // Redes de seguridad (hojas ya cargadas / reglas insertadas despues)
     document.addEventListener('DOMContentLoaded', scanAllSheets);
     window.addEventListener('load', scanAllSheets);
@@ -381,7 +400,7 @@
       findObs.disconnect();
     }
   });
-  findObs.observe(document.documentElement, { childList: true, subtree: true });
+  whenRoot((root) => findObs.observe(root, { childList: true, subtree: true }));
 
   let rt;
   const schedule = () => { clearTimeout(rt); rt = setTimeout(applyViewport, 120); };

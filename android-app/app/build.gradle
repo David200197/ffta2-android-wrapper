@@ -32,4 +32,7 @@ android {
     }
 }
 
-dependencies {}
+dependencies {
+    // WebViewCompat.addDocumentStartJavaScript: inyeccion fiable antes de cualquier script de la pagina
+    implementation 'androidx.webkit:webkit:1.8.0'
+}
