@@ -1,226 +1,311 @@
-# ffta2-android-wrapper
+# ffta2-android-wrapper (ALFA)
 
-App Android mínima (un WebView) que carga `https://ffta2.dev` real e inyecta, **antes de que cargue el bundle del juego**, un parche que derriba la pantalla *"Play on a PC"* y renderiza el layout de escritorio escalado al móvil.
+Minimal Android app (a WebView) that loads the real `https://ffta2.dev` and injects, **before the game bundle loads**, a patch that takes down the *"Play on a PC"* screen and renders the desktop layout scaled to mobile.
 
-> Diseñado para: **login con Discord** + multiplayer (todo funciona porque la app está sobre el origen real `ffta2.dev`) + iteración del parche **sin servidor ni Node.js**: editas `android-app/app/src/main/assets/patch.js`, compilas con `dev.bat run`, y el cambio viaja dentro del APK.
+> **Designed for:** Discord login + multiplayer (everything works because the app runs on the real origin `ffta2.dev`) + patch iteration **without a server or Node.js**: you edit `android-app/app/src/main/assets/patch.js`, build with `dev.bat run`, and the change travels inside the APK.
+>
+> **Includes:** floating virtual gamepad (AssistiveTouch-style) with D-pad + numeric keypad + right click, and a `.nds` ROM picker integrated into the game.
 
 ---
 
-## Arquitectura (en 30 segundos)
+## Architecture (in 30 seconds)
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│  App Android (WebView)                                   │
+│  Android App (WebView + GamepadOverlay)                  │
 │                                                          │
-│  1. El WebView pide https://ffta2.dev/                   │
-│  2. PatchWebViewClient intercepta SOLO el HTML principal │
+│  1. The WebView requests https://ffta2.dev/              │
+│  2. PatchWebViewClient intercepts ONLY the main HTML     │
 │     (shouldInterceptRequest + isForMainFrame)            │
-│  3. Le inyecta <script>assets/patch.js</script>          │
-│     justo después de <head>                              │
-│  4. Devuelve el HTML parcheado al WebView                │
-│  5. patch.js corre ANTES que el bundle del juego →       │
-│     matchMedia parcheado + viewport 1280                 │
+│  3. It injects <script>assets/patch.js</script>          │
+│     right after <head>                                   │
+│  4. Returns the patched HTML to the WebView              │
+│  5. patch.js runs BEFORE the game bundle →               │
+│     matchMedia patched + viewport 1280 + DPR capped      │
 │                                                          │
-│  Todo lo demás (JS/CSS/WS/OAuth) va directo a ffta2.dev  │
-│  por el WebView, sin tocar.                              │
+│  6. GamepadOverlay draws on top of the WebView:          │
+│     floating bubble + D-pad + numeric keypad             │
+│     injecting real KeyEvents into the WebView            │
+│                                                          │
+│  Everything else (JS/CSS/WS/OAuth/ROM) goes directly to  │
+│  ffta2.dev through the WebView, untouched.               │
 └──────────────────────────────────────────────────────────┘
 ```
 
-- Solo se intercepta el **documento HTML principal** de `ffta2.dev`. JS, CSS, imágenes, el WebSocket `wss://server.ffta2.dev` y el flujo OAuth de Discord fluyen **normales** por el WebView sobre el origen real → login y multiplayer intactos.
-- El parche vive **dentro del APK**, en `assets/patch.js`. Se empaqueta en cada build; no hay red, no hay cache, no hay servidor.
-- **Sin Node.js, sin patch-server, sin archivos que descargar en runtime.**
+- Only the **main HTML document** of `ffta2.dev` is intercepted. JS, CSS, images, the `wss://server.ffta2.dev` WebSocket, and the Discord OAuth flow all flow **normally** through the WebView on the real origin → login and multiplayer stay intact.
+- The patch lives **inside the APK**, in `assets/patch.js`. It's packaged on every build; no network, no cache, no server.
+- **No Node.js, no patch-server, no files to download at runtime.**
+- The **virtual gamepad** is 100% native (Kotlin + Canvas), it doesn't consume WebView FPS, and each button injects `KeyEvent`s with the correct `scanCode` (the game sees a PC keyboard).
+- **Loading `.nds` ROMs** uses `WebChromeClient.onShowFileChooser()` to hook the game's *Choose ROM* button to Android's native picker.
 
 ---
 
-## Requisitos (una sola vez)
+## Requirements (one-time)
 
-1. **Android Studio** (gratis, ~1 GB) — solo para compilar el APK. Descarga: <https://developer.android.com/studio>
-   - Al instalarlo, marca "Android SDK" y "Android SDK Platform" (te recomiendo SDK Platform 34).
-   - No hace falta crear un proyecto; vas a **abrir** el que ya está acá.
-2. **JDK 17** — Android Studio lo trae incluido (`C:\Program Files\Android\Android Studio\jbr`). Si no, `winget install Microsoft.OpenJDK.17`.
-3. **adb (platform-tools)** — suele venir con Android Studio. Si no, `winget install Google.PlatformTools`.
-4. **Opcional**: `dev.bat` (script de conveniencia incluido) para compilar/instalar/abrir con un solo comando.
+1. **Android Studio** (free, ~1 GB) — only to build the APK. Download: <https://developer.android.com/studio>
+   - During installation, check "Android SDK" and "Android SDK Platform" (I recommend SDK Platform 34).
+   - You don't need to create a project; you'll **open** the one already here.
+2. **JDK 17** — Android Studio bundles it (`C:\Program Files\Android\Android Studio\jbr`). If not, `winget install Microsoft.OpenJDK.17`.
+3. **adb (platform-tools)** — usually comes with Android Studio. If not, `winget install Google.PlatformTools`.
+4. **Optional**: `dev.bat` (included convenience script) to build/install/open with a single command.
+5. **Optional for web sandbox**: Node.js 18+ (`winget install OpenJS.NodeJS.LTS`) — only if you want to test the patch in desktop Chromium.
 
-> **Node.js ya no es necesario.** Puedes desinstalarlo (`winget uninstall OpenJS.NodeJS.LTS`) y borrar la carpeta `patch-server/` si aún la tienes.
-
----
-
-## Puesta en marcha
-
-### Camino rápido con `dev.bat` (recomendado)
-
-1. Conecta el móvil por **USB** con **Depuración USB** activada (Ajustes → Opciones de desarrollador → Depuración USB). Acepta el diálogo "¿Permitir depuración?" en el teléfono.
-2. Desde la raíz del proyecto:
-   ```bat
-   dev.bat doctor      :: opcional: verifica Java, SDK, adb y dispositivo
-   dev.bat run         :: compila + instala + abre la app
-   ```
-3. La app carga `https://ffta2.dev` con el parche inyectado → ves el landing real, no "Play on a PC". Loguéate con Discord y juega.
-
-> ¿Sin USB? Con la misma Wi-Fi, usa `dev.bat pair` (una vez, con el código de "Depuración inalámbrica") y luego `dev.bat connect IP:PUERTO`.
-
-### Camino manual (Android Studio)
-
-1. Android Studio → **File → Open** → selecciona la carpeta `android-app/`.
-2. Espera a que sincronice Gradle (la primera vez baja ~500 MB de SDK/Gradle).
-3. Conecta el móvil por USB con Depuración USB activa y acepta el diálogo.
-4. Selecciona tu móvil en el dropdown de arriba y pulsa **▶ Run**.
-5. La app se abre y carga `ffta2.dev` con el parche.
-
-> ¿Solo quieres un APK para pasar al teléfono? **Build → Build Bundle(s)/APK(s) → Build APK(s)** genera `app/build/outputs/apk/debug/app-debug.apk` (o `dev.bat apk`, que además lo copia a `apk/ffta2-debug.apk`). Activa "Orígenes desconocidos" en el móvil e instálalo.
-
-### Logueate con Discord y juega
-
-Pulsa **Continue with Discord**. El WebView abre el OAuth de Discord, vuelve a `ffta2.dev/auth/discord/callback`, el servidor de ffta2.dev valida tu sesión, y quedas logueado. El WebSocket del multiplayer conecta directo a `wss://server.ffta2.dev`. Todo como en PC.
+> **Node.js is no longer needed for the main flow.** You can uninstall it (`winget uninstall OpenJS.NodeJS.LTS`) and delete the `patch-server/` folder if you still have one.
 
 ---
 
-## Iterar el parche (sin servidor, sin Node)
+## Getting started
 
-Todo el parche vive en **un único archivo**:
+### Quick path with `dev.bat` (recommended)
+
+1. Connect the phone via **USB** with **USB Debugging** enabled (Settings → Developer options → USB debugging). Accept the "Allow debugging?" dialog on the phone.
+2. From the project root:
+
+```bat
+dev.bat doctor      :: optional: checks Java, SDK, adb, and device
+dev.bat run         :: builds + installs + opens the app
+```
+
+The app loads `https://ffta2.dev` with the injected patch → you see the real landing page, not "Play on a PC". Log in with Discord and play.
+
+> No USB? On the same Wi-Fi, use `dev.bat pair` (once, with the "Wireless debugging" code) and then `dev.bat connect IP:PORT`.
+
+### Manual path (Android Studio)
+
+1. Android Studio → File → Open → select the `android-app/` folder.
+2. Wait for Gradle to sync (the first time it downloads ~500 MB of SDK/Gradle).
+3. Connect the phone via USB with USB Debugging enabled and accept the dialog.
+4. Select your phone in the dropdown at the top and press ▶ Run.
+
+The app opens and loads `ffta2.dev` with the patch.
+
+Just want an APK to transfer to the phone? Build → Build Bundle(s)/APK(s) → Build APK(s) generates `app/build/outputs/apk/debug/app-debug.apk` (or `dev.bat apk`, which also copies it to `apk/ffta2-debug.apk`). Enable "Unknown sources" on the phone and install it.
+
+### Log in with Discord and play
+
+Press *Continue with Discord*. The WebView opens Discord's OAuth, returns to `ffta2.dev/auth/discord/callback`, the ffta2.dev server validates your session, and you're logged in. The multiplayer WebSocket connects directly to `wss://server.ffta2.dev`. Everything just like on PC.
+
+### Load your `.nds` ROM
+
+Inside the game, pressing *Choose ROM* opens Android's native file picker. Navigate to your `.nds` (or `.zip`) and select it. The game receives it via `<input type="file">` with no extra intervention.
+
+> You need your legal copy of the Final Fantasy Tactics A2 ROM (US/EU). The app does not include or provide it.
+
+### Virtual gamepad (GamepadOverlay)
+
+When you open the app you'll see a **floating white bubble** (AssistiveTouch-style) on one side. It can be dragged and snaps to the nearest edge.
+
+- **Double-tap the bubble** → activates gamepad mode.
+- **Left panel**: movement D-pad (Q W E / A D / S) + *Esc* button top-left.
+- **Right panel**: numeric keypad 1..9 + **right-click** button (fires `contextmenu` at the last touched point).
+- **Bottom-center panel**: **X** button → returns to the bubble.
+- **Classic / Modern switch**:
+  - **Classic**: `WASD` to move, `E` to wait.
+  - **Modern**: keyboard arrows to move, `W` to wait.
+- The preference is saved in `SharedPreferences` ("gamepad").
+- **Multitouch**: each finger is independent. Sliding across the D-pad changes direction without lifting (auto-repeat at 45 ms after a 450 ms delay).
+
+Touches that **don't** land on a gamepad button pass through to the game, so you can touch the map/UI with the gamepad active.
+
+---
+
+## Iterating the patch (no server, no Node)
+
+The entire patch lives in a single file:
 
 ```
 android-app/app/src/main/assets/patch.js
 ```
 
-Flujo:
+Flow:
 
 ```bat
-:: 1. editas android-app\app\src\main\assets\patch.js en tu editor
-:: 2. guardas
+:: 1. edit android-app\app\src\main\assets\patch.js in your editor
+:: 2. save
 dev.bat run
-:: → gradlew installDebug reempaqueta los assets → APK nuevo → instala → abre
+:: → gradlew installDebug repackages the assets → new APK → installs → opens
 ```
 
-Cada `dev.bat run` reconstruye el APK con el `patch.js` actual. `installDebug` reemplaza el APK instalado, así que la app ejecuta el JS nuevo. **No hay cache de por medio** — el parche se sirve siempre desde `assets/` del APK instalado.
+Every `dev.bat run` rebuilds the APK with the current `patch.js`. `installDebug` replaces the installed APK, so the app runs the new JS. There's no cache involved — the patch is always served from the installed APK's `assets/`.
 
-Parámetros útiles en `patch.js`:
+### Useful parameters in `patch.js`
 
 ```js
-const DESKTOP_WIDTH = 1280;  // baja a 1024 si se ve muy chico; sube a 1440 para más escritorio
+const CONFIG = {
+  LAYOUT: 'desktop',        // 'desktop' (virtual monitor) or 'mobile' (game's native CSS)
+  DESKTOP_WIDTH: 1920,      // virtual monitor width in CSS px
+  DESKTOP_CSS: true,        // rewrites @media (pointer:coarse) in the CSSOM
+  HOVER_STYLES: false,      // enables desktop :hover (not recommended on touch)
+  LOCK_ZOOM: true,          // freezes scale (min=max, user-scalable=no)
+  MAX_DPR: 1.0,             // devicePixelRatio cap (FPS fix, see below)
+  STRIP_BLENDS: true,       // neutralizes mix-blend-mode (Mali mobile GPU fix)
+  FRAME_CAP: 0,             // 0 = no limit; 30 = caps rAF at ~30 fps (experimental)
+};
 ```
 
-Si sospechas que un cambio no llegó (por un build incremental raro), fuerza un rebuild limpio:
+**FPS fix (v4.2)**: the game sizes its canvases as `cssPx * dpr`, and with the phone's real DPR (~2.8125) it creates ~180 MB textures and drops FPS. `MAX_DPR = 1.0` reduces that by 7.9×; since it's pixel art with `image-rendering: pixelated`, the visual loss is minimal. If the HUD looks too soft, try `1.25`.
+
+**GPU fix (v4.2)**: `STRIP_BLENDS = true` neutralizes `mix-blend-mode` (the game's 2 canvases with `plus-lighter`), which forces the mobile compositor to create intermediate surfaces — very expensive on entry-level Mali GPUs (Galaxy A16 and similar).
+
+**Experimental frame cap**: `FRAME_CAP = 30` limits `requestAnimationFrame` to give "stable 30" instead of 60 with drops to 15. ⚠️ If the game ties its logic to rAF, it could run at half speed; set it back to `0` if that happens.
+
+If you suspect a change didn't land (due to a weird incremental build), force a clean rebuild:
 
 ```bat
 dev.bat clean
 dev.bat run
 ```
 
-### Depuración avanzada (ver consola del juego desde tu PC)
+---
 
-La app llama `WebView.setWebContentsDebuggingEnabled(true)` en builds debug. Conecta el móvil por USB y en Chrome de tu PC abre:
+## Advanced debugging (see the game console from your PC)
+
+The app calls `WebView.setWebContentsDebuggingEnabled(true)` in debug builds. Connect the phone via USB and open in Chrome on your PC:
 
 ```
 chrome://inspect/#devices
 ```
 
-Verás el WebView de ffta2 → **inspect**. Tienes consola, DOM, red, todo. El banner azul `[ffta2-wrapper] patch cargado` confirma que el parche corrió.
+(or `dev.bat inspect`, which generates the direct hyperlink). You'll see the ffta2 WebView → *inspect*. You have console, DOM, network, everything. The blue banner `[ffta2-wrapper] patch cargado` confirms the patch ran.
 
 ---
 
-## Cómo funciona el bypass
+## How the bypass works
 
-ffta2.dev bloquea el móvil con UNA condición client-side:
+`ffta2.dev` blocks mobile with ONE client-side condition:
 
 ```js
 if (matchMedia('(pointer: coarse)').matches &&
     matchMedia('(max-width: 63.98rem) and (pointer: coarse)').matches) {
-    mostrar "Play on a PC";   // y el juego no carga
+    show "Play on a PC";   // and the game doesn't load
 }
 ```
 
-El parche sobreescribe `window.matchMedia` para que cualquier query con `pointer: coarse` devuelva `matches:false` y cualquier `pointer: fine` devuelva `true`. Además fuerza `width=1280` en el viewport meta para que el CSS del juego se renderice como en un monitor y el navegador lo encoja para caber en el móvil en vertical. No toca `userAgent`, no toca el servidor, no rompe OAuth ni el WS.
+The patch:
 
-Detalle completo de la ingeniería inversa en la conversación previa.
+1. Overrides `window.matchMedia` so that any query with `pointer: coarse` returns `matches: false` and any `pointer: fine` returns `true`.
+2. Rewrites the `@media (pointer: coarse)` rules in the game's CSS via the CSSOM → the WebView's CSS engine also sees a "non-touch" pointer.
+3. Forces `width=1920` in the viewport meta so the game's CSS renders as on a monitor and the browser shrinks it to fit the phone.
+4. Caps `devicePixelRatio` and `mix-blend-mode` to keep FPS up on entry-level phones.
 
----
-
-## Comandos de `dev.bat`
-
-```
-Compilar / instalar
-  run              Compila + instala + abre la app en el telefono   (el de todos los días)
-  build            Compila el APK debug
-  install          Compila + instala (sin abrir)
-  release          Compila APK release
-  apk              Compila y copia el APK a .\apk\ffta2-debug.apk
-  clean            gradlew clean
-  uninstall        Desinstala la app del telefono
-
-App en el telefono
-  launch           Abre la app
-  stop             Cierra la app
-  restart          Cierra y vuelve a abrir (recarga la pagina)
-  logs             Logcat solo de tu app (Ctrl+C para salir)
-  logs-all         Logcat completo con filtro opcional:  dev.bat logs-all chromium
-  shot             Captura de pantalla -> .\screenshot.png
-  clear            Borra los datos de la app (sesion Discord, storage, etc.)
-
-Dispositivo
-  devices          Lista dispositivos adb
-  pair             Vincula por Wi-Fi (Depuracion inalambrica -> codigo)
-  connect IP:PORT  Conecta por Wi-Fi
-  disconnect       Desconecta dispositivos Wi-Fi
-
-Otros
-  doctor           Revisa Java, SDK, adb y dispositivo
-  help             Esta ayuda
-```
+It doesn't touch the `userAgent` (it only pins it to Chrome desktop in WebSettings), doesn't touch the server, doesn't break OAuth or the WS.
 
 ---
 
-## Problemas comunes
+## `dev.bat` commands
 
-| Síntoma | Causa / fix |
-|---|---|
-| La app abre pero ffta2.dev se ve "en blanco" / sin parchear | Revisa `chrome://inspect` y busca el banner `[ffta2-wrapper] patch cargado` en la consola. Si no está, el HTML no se interceptó: comprueba que `PatchWebViewClient.shouldInterceptRequest` recibe `isForMainFrame=true` para `ffta2.dev`. |
-| Sigue apareciendo "Play on a PC" | El parche no se inyectó a tiempo. Mismo chequeo que arriba. Si el banner aparece pero la puerta también, edita `patch.js` y confirma que la regex de `pointer: coarse` coincide con lo que consulta el juego. |
-| Cambié `assets/patch.js` y no veo el cambio | `dev.bat clean` y `dev.bat run` para forzar rebuild completo. `dev.bat run` por sí solo reempaqueta, pero un build incremental raro podría reusar el APK. |
-| Discord: "Invalid redirect_uri" | **No debería pasar** (la app carga el origen real ffta2.dev). Si pasa, es que algo interceptó el flujo OAuth — revisa que `shouldInterceptRequest` solo toca el main frame de ffta2.dev (ya lo hace). |
-| Las cookies de sesión no persisten entre arranques | `CookieManager.setAcceptCookie(true)` ya está. En Android 11+, las cookies sobreviven reinstalaciones de la app. |
-| `cleartext Traffic not permitted` | No aplica: la app solo habla HTTPS con `ffta2.dev`. `usesCleartextTraffic="true"` está en el Manifest por si acaso, pero ya no hay HTTP plano. |
-| El texto en vertical es muy chico | En `patch.js` baja `DESKTOP_WIDTH` a `1024`. O pellizca para ampliar (`maximum-scale=4`). |
-| No tengo Android Studio | Compila una vez en cualquier máquina, pasa el `app-debug.apk` al móvil e instálalo. O usa el `dev.bat apk` para generar el APK. |
-| `dev.bat` dice "No encuentro un JDK compatible" | Instala JDK 17: `winget install Microsoft.OpenJDK.17`. O abre Android Studio una vez para que se registre su JBR. |
-| `dev.bat` dice "No encuentro adb" | `winget install Google.PlatformTools`. O instala Android Studio, que lo incluye. |
+### Build / install
+
+| Command    | Description                                                     |
+|------------|-----------------------------------------------------------------|
+| `run`      | Builds + installs + opens the app on the phone **(the everyday one)** |
+| `build`    | Builds the debug APK                                            |
+| `install`  | Builds + installs (without opening)                             |
+| `release`  | Builds the release APK                                          |
+| `apk`      | Builds and copies the APK to `.\apk\ffta2-debug.apk`            |
+| `clean`    | `gradlew clean`                                                 |
+| `uninstall`| Uninstalls the app from the phone                               |
+
+### App on the phone
+
+| Command     | Description                                                    |
+|-------------|----------------------------------------------------------------|
+| `launch`    | Opens the app                                                  |
+| `stop`      | Closes the app                                                 |
+| `restart`   | Closes and reopens (reloads the page)                          |
+| `logs`      | Logcat for your app only (Ctrl+C to exit)                      |
+| `logs-all`  | Full logcat with optional filter: `dev.bat logs-all chromium`  |
+| `inspect`   | Opens `chrome://inspect/#devices` (Chrome/Edge) to debug the WebView |
+| `shot`      | Screenshot → `.\screenshot\screenshot-YYYYMMDD-HHMMSS.png`     |
+| `shot-html` | Dumps HTML+CSS+JS of the viewport (via CDP over adb) → `.\screenshot\html-<stamp>\` with `context.md` ready for an LLM |
+| `clear`     | Clears the app's data (Discord session, storage, etc.)         |
+
+### Device
+
+| Command            | Description                                           |
+|--------------------|-------------------------------------------------------|
+| `devices`          | Lists adb devices                                     |
+| `pair`             | Pairs over Wi-Fi (Wireless debugging → code)          |
+| `connect IP:PORT`  | Connects over Wi-Fi                                   |
+| `disconnect`       | Disconnects Wi-Fi devices                             |
+
+### Web sandbox (Playwright, `web-sandbox\`)
+
+| Command                 | Description                                                 |
+|-------------------------|-------------------------------------------------------------|
+| `sandbox`               | Starts the sandbox (`npm start`; runs `npm install` if missing). Accepts args: `dev.bat sandbox --shot` |
+| `shot-html-desktop`     | Dumps DOM+CSS+JS of `ffta2.dev` in desktop Chromium (Playwright) with `patch.js` injected. Useful for iterating without a phone |
+
+### Other
+
+| Command  | Description                                     |
+|----------|-------------------------------------------------|
+| `doctor` | Checks Java, SDK, adb, and device               |
+| `help`   | This help                                       |
 
 ---
 
-## Estructura del proyecto
+## Common issues
+
+| Symptom | Cause / fix |
+|---------|-------------|
+| The app opens but ffta2.dev looks "blank" / unpatched | Check `chrome://inspect` and look for the `[ffta2-wrapper] patch cargado` banner in the console. If it's not there, the HTML wasn't intercepted: verify that `PatchWebViewClient.shouldInterceptRequest` receives `isForMainFrame=true` for `ffta2.dev`. |
+| "Play on a PC" still appears | The patch wasn't injected in time. Same check as above. If the banner appears but the gate also does, edit `patch.js` and confirm the `pointer: coarse` regex matches what the game queries. |
+| I changed `assets/patch.js` and don't see the change | `dev.bat clean` and `dev.bat run` to force a full rebuild. `dev.bat run` alone repackages, but a weird incremental build might reuse the APK. |
+| Discord: "Invalid redirect_uri" | This shouldn't happen (the app loads the real origin `ffta2.dev`). If it does, something intercepted the OAuth flow — verify that `shouldInterceptRequest` only touches the main frame of `ffta2.dev` (it already does). |
+| Session cookies don't persist across launches | `CookieManager.setAcceptCookie(true)` is already set. On Android 11+, cookies survive app reinstalls. |
+| Cleartext traffic not permitted | Not applicable: the app only speaks HTTPS with `ffta2.dev`. `usesCleartextTraffic="true"` is in the Manifest just in case, but there's no plain HTTP anymore. |
+| Text in portrait is too small | In `patch.js`, lower `DESKTOP_WIDTH` to `1024`. Or pinch to zoom (`maximum-scale=4` with `LOCK_ZOOM: false`). |
+| Low FPS on entry-level (Galaxy A16, Mali-G52) | Verify that `MAX_DPR: 1.0` and `STRIP_BLENDS: true` are active in `patch.js`. Run `__ffta2Patch.canvasCheck()` in the `chrome://inspect` console mid-game: if the backing/CSS ratios come out ~2.8, the DPR cap didn't land in time (clean rebuild). |
+| Zoom activates on its own with quick taps | Already disabled in `MainActivity` (`setSupportZoom(false)`) and in `patch.js` (`LOCK_ZOOM: true`). |
+| The "Choose ROM" button doesn't respond | `MainActivity` already implements `WebChromeClient.onShowFileChooser()`. If it fails, try `dev.bat clear` and restart. |
+| I don't have Android Studio | Build once on any machine, transfer `app-debug.apk` to the phone, and install it. Or use `dev.bat apk` to generate the APK. |
+| `dev.bat` says "No encuentro un JDK compatible" | Install JDK 17: `winget install Microsoft.OpenJDK.17`. Or open Android Studio once so its JBR gets registered. |
+| `dev.bat` says "No encuentro adb" | `winget install Google.PlatformTools`. Or install Android Studio, which includes it. |
+
+---
+
+## Project structure
 
 ```
 ffta2-android-wrapper/
-├── README.md                   ← este archivo
-├── dev.bat                     ← wrapper de dev.ps1 (doble-click / consola)
-├── dev.ps1                     ← CLI: build, install, run, logs, shot…
+├── README.md                   ← this file
+├── dev.bat                     ← wrapper for dev.ps1 (double-click / console)
+├── dev.ps1                     ← CLI: build, install, run, logs, shot, shot-html…
 ├── apk/
-│   └── ffta2-debug.apk         ← (generado por "dev.bat apk")
-└── android-app/                ← ábrelo en Android Studio si prefieres la GUI
-    ├── settings.gradle
-    ├── build.gradle
-    ├── gradle.properties
-    ├── gradlew / gradlew.bat
-    ├── gradle/wrapper/
-    │   ├── gradle-wrapper.jar
-    │   └── gradle-wrapper.properties
-    └── app/
-        ├── build.gradle
-        └── src/main/
-            ├── AndroidManifest.xml
-            ├── assets/
-            │   └── patch.js               ← EL PARCHE (editable, único archivo)
-            ├── java/com/ffta2/wrapper/
-            │   ├── MainActivity.kt        ← WebView + settings
-            │   └── PatchWebViewClient.kt  ← intercepta HTML + inyecta patch.js
-            └── res/values/strings.xml
+│   └── ffta2-debug.apk         ← (generated by "dev.bat apk")
+├── screenshot/                 ← PNG screenshots and HTML+CSS+JS dumps
+├── android-app/                ← open it in Android Studio if you prefer the GUI
+│   ├── settings.gradle
+│   ├── build.gradle
+│   ├── gradle.properties
+│   ├── gradlew / gradlew.bat
+│   ├── gradle/wrapper/
+│   │   ├── gradle-wrapper.jar
+│   │   └── gradle-wrapper.properties
+│   └── app/
+│       ├── build.gradle
+│       └── src/main/
+│           ├── AndroidManifest.xml
+│           ├── assets/
+│           │   └── patch.js                ← THE PATCH (editable, single file)
+│           ├── java/com/ffta2/wrapper/
+│           │   ├── MainActivity.kt         ← WebView + ROM picker + window setup
+│           │   ├── PatchWebViewClient.kt   ← intercepts HTML + injects patch.js
+│           │   └── GamepadOverlay.kt       ← floating virtual gamepad (Canvas + KeyEvents)
+│           └── res/values/strings.xml
+└── web-sandbox/                ← Playwright (Chromium) replica of PatchWebViewClient
+    ├── package.json
+    ├── sandbox.js              ← interactive mode / --shot
+    ├── shot-html-desktop.js    ← dumps DOM+CSS+JS to ../screenshot/html-desktop-*
+    └── inject.test.js          ← unit test for the HTML injection
 ```
 
-> `patch-server/` y cualquier dependencia de Node.js han sido eliminados. Si tenías una copia antigua del proyecto, bórrala.
+`patch-server/` and any Node.js dependency have been removed from the main flow. If you had an old copy of the project, delete it.
 
 ---
 
-## Notas legales / de juego
+## Legal / game notes
 
-- Necesitas tu **ROM `.nds`** de Final Fantasy Tactics A2 (US/EU) para desbloquear el contenido del juego, igual que en PC. La app no lo incluye ni lo facilita.
-- Esto es un wrapper de navegador para acceder a ffta2.dev desde un dispositivo que el juego no soporta oficialmente. No modifica el juego ni da ventajas; solo cambia cómo tu dispositivo se presenta al CSS del cliente.
+- You need your `.nds` ROM of Final Fantasy Tactics A2 (US/EU) to unlock the game content, same as on PC. The app does not include or provide it.
+- This is a browser wrapper to access `ffta2.dev` from a device the game doesn't officially support. It doesn't modify the game or grant any advantages; it only changes how your device presents itself to the client's CSS/JS.
