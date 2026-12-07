@@ -224,4 +224,3 @@ ffta2-android-wrapper/
 
 - Necesitas tu **ROM `.nds`** de Final Fantasy Tactics A2 (US/EU) para desbloquear el contenido del juego, igual que en PC. La app no lo incluye ni lo facilita.
 - Esto es un wrapper de navegador para acceder a ffta2.dev desde un dispositivo que el juego no soporta oficialmente. No modifica el juego ni da ventajas; solo cambia cómo tu dispositivo se presenta al CSS del cliente.
-```
