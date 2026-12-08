@@ -30,9 +30,10 @@ import kotlin.math.hypot
  *  - Burbuja blanca flotante (estilo AssistiveTouch): se arrastra y se pega al
  *    borde mas cercano. DOBLE TOQUE => activa el modo mando.
  *  - Modo mando:
- *      izquierda : Q W E / A D / S  (cruz de movimiento)  +  Esc arriba-izquierda
+ *      izquierda : Q W E / A S D  (cruz de movimiento, estilo teclado PC)
+ *                  + Esc arriba-izquierda
  *      derecha   : 1..9 (teclado numerico) + boton tactil de clic derecho
- *      abajo-centro : boton X => vuelve a la burbuja
+ *      arriba-derecha : boton X => vuelve a la burbuja
  *  - Cada boton inyecta KeyEvents reales de teclado en el WebView (keydown /
  *    keyup con key + code correctos, como un PC). Multitouch: cada dedo es
  *    independiente, y deslizar por la cruz cambia de direccion sin soltar.
@@ -51,8 +52,7 @@ class GamepadOverlay(
         private const val CELL_DP = 50f        // lado de cada boton
         private const val GAP_DP = 6f          // separacion entre botones
         private const val EDGE_DP = 28f        // margen lateral (curva del telefono)
-        private const val BOTTOM_DP = 14f      // margen inferior
-        private const val TOP_DP = 10f         // margen superior (Esc)
+        private const val TOP_DP = 10f         // margen superior (Esc / X)
         private const val BUBBLE_DP = 52f      // area tactil de la burbuja
         private const val BUBBLE_RADIUS_DP = 21f
         private const val CLOSE_DP = 44f       // area tactil del boton X
@@ -204,16 +204,17 @@ class GamepadOverlay(
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
     // Celdas de la cruz izquierda. Su tecla cambia segun el modo (clasico/moderno).
+    // Distribucion estilo teclado PC: Q W E arriba / A S D abajo.
     private val cQ = Cell(kQ, 0, 0)
     private val cUp = Cell(kW, 1, 0)
     private val cWait = Cell(kE, 2, 0)
     private val cLeft = Cell(kA, 0, 1)
+    private val cDown = Cell(kS, 1, 1)
     private val cRight = Cell(kD, 2, 1)
-    private val cDown = Cell(kS, 1, 2)
 
     private val leftPad = PadView(
-        3, 3, allowSlide = true,
-        cells = listOf(cQ, cUp, cWait, cLeft, cRight, cDown)
+        3, 2, allowSlide = true,
+        cells = listOf(cQ, cUp, cWait, cLeft, cDown, cRight)
     )
 
     private val rightPad = PadView(
@@ -293,33 +294,47 @@ class GamepadOverlay(
 
     private fun applyMargins() {
         val edge = dp(EDGE_DP).toInt()
-        val bottom = dp(BOTTOM_DP).toInt()
         val top = dp(TOP_DP).toInt()
 
+        val leftPadHeight = 2 * dp(CELL_DP) + dp(GAP_DP)
+        val modeSwitchHeight = dp(30f)
+
         (leftPad.layoutParams as LayoutParams).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
             leftMargin = edge + insetL
-            bottomMargin = bottom
+            topMargin = 0
+            bottomMargin = 0
         }
+
+        // Queda justo encima del pad de movimiento, ahora centrado verticalmente.
         (modeSwitch.layoutParams as LayoutParams).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
             leftMargin = edge + insetL
-            bottomMargin = bottom + (3 * dp(CELL_DP) + 2 * dp(GAP_DP) + dp(8f)).toInt()
+            topMargin = 0
+            bottomMargin = (leftPadHeight / 2f + dp(8f) + modeSwitchHeight / 2f).toInt()
         }
+
         (rightPad.layoutParams as LayoutParams).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
             rightMargin = edge + insetR
-            bottomMargin = bottom
+            topMargin = 0
+            bottomMargin = 0
         }
+
         (escPad.layoutParams as LayoutParams).apply {
             gravity = Gravity.TOP or Gravity.START
             leftMargin = edge + insetL
             topMargin = top
         }
+
+        // Boton X: borde superior derecho, un poco por debajo del borde.
         (closeBtn.layoutParams as LayoutParams).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(6f).toInt()
+            gravity = Gravity.TOP or Gravity.END
+            rightMargin = edge + insetR
+            topMargin = top + dp(8f).toInt()
+            bottomMargin = 0
         }
+
         requestLayout()
     }
 
