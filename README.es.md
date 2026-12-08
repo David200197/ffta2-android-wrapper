@@ -170,6 +170,71 @@ chrome://inspect/#devices
 
 ---
 
+## Herramienta de métricas (solo dev)
+
+Para diagnosticar problemas de rendimiento (p.ej. **"el combate empieza fluido y a los minutos bajan mucho los FPS"**) sin tocar el APK ni `patch.js`. El colector (`metrics.js`, en la raíz del proyecto) se **inyecta por Chrome DevTools Protocol** (el mismo canal que usa `shot-html`) solo mientras corre el comando; en producción simplemente no existe.
+
+### Flujo de uso
+
+1. Conecta el móvil por USB (o Wi-Fi con `dev.bat connect`), abre el juego y entra a tu partida.
+2. En el PC: `dev.bat metrics` (o `dev.bat metrics 2` para sondeo cada 2 s). Verás una línea de estado por ciclo.
+3. **Juega y reproduce el problema.** Opcional: `adb shell svc power stayon usb` para que la pantalla no se apague.
+4. Marca momentos clave desde **otra** consola: `dev.bat metrics-mark inicio combate`, `dev.bat metrics-mark empeoro`, etc.
+5. Al terminar: **Ctrl+C**. Todo queda en `metric.log` (raíz del proyecto, JSON-lines, se acumula entre sesiones).
+6. `dev.bat metrics-view` → resumen con línea de tiempo y hallazgos automáticos (caída de FPS, crecimiento de memoria, throttling térmico…).
+7. **Entrega `metric.log` completo a tu IA** para el análisis fino; cada campo está documentado abajo.
+
+> La sesión termina sola si cierras/minimizas la app (minimizar = cerrar). El comando detecta recargas de página y renderer muerto, y se recupera solo.
+
+### Qué mide cada campo
+
+**Muestras `js`** (una por ventana de ~5 s, medidas dentro de la página):
+
+| Campo | Significado |
+|-------|-------------|
+| `fps` / `f1` | FPS medios de la ventana y **peor segundo completo** (bajones puntuales) |
+| `gp95` / `gmax` | Percentil 95 y máximo de separación entre frames en ms (jank) |
+| `rn` / `rms` / `rmx` | Nº de callbacks rAF y ms totales/máximos de ejecución → si `rms` crece con el tiempo, **el trabajo por frame crece** |
+| `lt` / `ltm` | Long tasks (>50 ms): nº y ms totales (bloqueos del hilo principal) |
+| `hu` / `ht` / `hl` | Heap JS usado/total/límite en MB; subida continua = **leak de JS** |
+| `gc` | GCs mayores detectados en la ventana (caídas bruscas de `hu`) |
+| `dom` | Nodos DOM totales (crecimiento = leak de DOM) |
+| `cvn` / `cvmb` / `cvr` | Nº de canvas, MB de backing-store (ancho·alto·4) y si alguno **cambió de tamaño** |
+| `ts` / `ti` | setTimeout/setInterval activos (crecimiento = leak de timers) |
+| `la` / `lr` / `ln` | add/removeEventListener de la ventana + neto (crecimiento = leak de listeners) |
+| `wmb` / `wg` | Memoria WebAssembly seguida en MB (¡el núcleo del emulador NDS!) y KB crecidos |
+| `ib` / `ab` / `ac` / `gl` | Acumulados: `createImageBitmap`, `AudioBufferSourceNode.start`, `AudioContext`, contextos WebGL creados |
+| `wsn` / `wso` | WebSockets totales / abiertos |
+| `med` / `res` | Elementos `audio\|video` y entradas de `performance.getEntriesByType('resource')` |
+| `vis` / `evs` | `visibilityState` y eventos de la ventana (visibilidad, `webglcontextlost`…) |
+| `pf` | Último FPS del medidor de `patch.js` (cruce de verificación) |
+
+**Muestras `native`** (una por ciclo de sondeo, medidas por adb):
+
+| Campo | Significado |
+|-------|-------------|
+| `pss` / `gfx` / `jav` / `nheap` | PSS total, memoria **Graphics (GPU)**, Java Heap y Native Heap en MB (`dumpsys meminfo`) |
+| `cpu` / `cpuTop` | CPU % de la app + procesos hijos; el hijo más activo (`dumpsys cpuinfo`) |
+| `temp` | Temperatura de batería en °C (`dumpsys battery`) |
+| `thm` | Estado térmico si el dispositivo lo reporta (none/light/moderate/…) |
+| `fmin` / `fmax` | Frecuencias actuales de los cores en kHz — **si `fmax` cae con `temp` subiendo, hay throttling térmico** |
+| `janky` / `p95` | Frames janky y percentil 95 de la UI nativa (`dumpsys gfxinfo`) |
+
+**Otras líneas:** `session` (dispositivo, pid, offset de reloj), `env` (foto inicial: `canvasCheck()` del parche, dpr, hilos — útil para verificar si el tope DPR llegó a tiempo), `ev` (eventos: `wasm-grow`, `js-error`, `webglcontextlost`, marcas in-page) y `mark` (tus marcas manuales).
+
+### Interpretación rápida
+
+| Patrón en metric.log | Conclusión típica |
+|----------------------|-------------------|
+| FPS bajan + `fmax` cae + `temp` sube | **Throttling térmico** (el chip se protege) |
+| FPS bajan + `hu`/`pss`/`dom`/`ts` crecen sin parar | **Leak** (JS, DOM, timers o listeners) |
+| FPS bajan + `rms`/`lt` crecen con memoria estable | El juego/emulador **acumula trabajo por frame** |
+| `gfx` crece sin parar | **Fuga de texturas GPU** (canvas/WebGL sin liberar) |
+| `wg` > 0 repetido / `wmb` crece | El emulador crece su **memoria WASM** (estado del juego) |
+| `webglcontextlost` en `ev` | La GPU mató el contexto (memoria GPU agotada) |
+
+---
+
 ## Cómo funciona el bypass
 
 `ffta2.dev` bloquea el móvil con UNA condición client-side:
@@ -236,6 +301,16 @@ No toca `userAgent` (solo lo fija a Chrome desktop en WebSettings), no toca el s
 | `sandbox`               | Levanta el sandbox (`npm start`; hace `npm install` si falta). Acepta args: `dev.bat sandbox --shot` |
 | `shot-html-desktop`     | Captura DOM+CSS+JS de `ffta2.dev` en Chromium desktop (Playwright) con `patch.js` inyectado. Útil para iterar sin teléfono |
 
+### Métricas de rendimiento (solo dev; **no** toca el APK ni `patch.js`)
+
+| Comando         | Descripción                                                  |
+|-----------------|--------------------------------------------------------------|
+| `metrics`       | Graba FPS/jank/heap/canvas/PSS/CPU/temperatura a `metric.log` mientras juegas. Ctrl+C para parar. Opcional: segundos de sondeo (2–30): `dev.bat metrics 2` |
+| `metrics-mark`  | Anota un evento con hora en `metric.log`, desde **otra** consola mientras corre `metrics`: `dev.bat metrics-mark inicio combate` |
+| `metrics-view`  | Resumen + hallazgos automáticos de la última sesión (todas: `dev.bat metrics-view all`) |
+
+Ver [Herramienta de métricas](#herramienta-de-métricas-solo-dev) abajo.
+
 ### Otros
 
 | Comando  | Descripción                                     |
@@ -257,6 +332,7 @@ No toca `userAgent` (solo lo fija a Chrome desktop en WebSettings), no toca el s
 | Cleartext traffic not permitted | No aplica: la app solo habla HTTPS con `ffta2.dev`. `usesCleartextTraffic="true"` está en el Manifest por si acaso, pero ya no hay HTTP plano. |
 | El texto en vertical es muy chico | En `patch.js` baja `DESKTOP_WIDTH` a `1024`. O pellizca para ampliar (`maximum-scale=4` con `LOCK_ZOOM: false`). |
 | FPS bajos en gamas de entrada (Galaxy A16, Mali-G52) | Verifica que `MAX_DPR: 1.0` y `STRIP_BLENDS: true` estén activos en `patch.js`. Ejecuta `__ffta2Patch.canvasCheck()` en la consola de `chrome://inspect` en partida: si los ratios backing/CSS salen ~2.8, el tope DPR no llegó a tiempo (rebuild limpio). |
+| FPS que se degradan con el tiempo (bien al inicio, peor a los minutos) | Graba una sesión con `dev.bat metrics` (ver [Herramienta de métricas](#herramienta-de-métricas-solo-dev)), marca el inicio del combate con `metrics-mark` y entrega `metric.log` a tu IA: distingue throttling térmico, leak de memoria, fuga de texturas GPU o trabajo acumulado por frame. |
 | El zoom se activa solo con toques rápidos | Ya desactivado en `MainActivity` (`setSupportZoom(false)`) y en `patch.js` (`LOCK_ZOOM: true`). |
 | El botón "Choose ROM" no responde | `MainActivity` ya implementa `WebChromeClient.onShowFileChooser()`. Si falla, prueba `dev.bat clear` y reinicia. |
 | No tengo Android Studio | Compila una vez en cualquier máquina, pasa el `app-debug.apk` al móvil e instálalo. O usa el `dev.bat apk` para generar el APK. |
@@ -271,7 +347,8 @@ No toca `userAgent` (solo lo fija a Chrome desktop en WebSettings), no toca el s
 ffta2-android-wrapper/
 ├── README.md                   ← este archivo
 ├── dev.bat                     ← wrapper de dev.ps1 (doble-click / consola)
-├── dev.ps1                     ← CLI: build, install, run, logs, shot, shot-html…
+├── dev.ps1                     ← CLI: build, install, run, logs, shot, shot-html, metrics…
+├── metrics.js                   ← colector de metricas (solo dev; lo inyecta "dev metrics" via CDP)
 ├── apk/
 │   └── ffta2-debug.apk         ← (generado por "dev.bat apk")
 ├── screenshot/                 ← capturas PNG y volcados HTML+CSS+JS

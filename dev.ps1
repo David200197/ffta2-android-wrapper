@@ -24,11 +24,19 @@ $Package   = "com.ffta2.wrapper"
 $Activity  = "$Package/.MainActivity"
 $ApkOut    = Join-Path $AppDir "app\build\outputs\apk\debug\app-debug.apk"
 $ApkCopy   = Join-Path $Root "apk\ffta2-debug.apk"
+$MetricLog = Join-Path $Root "metric.log"
+$MetricsJs = Join-Path $Root "metrics.js"
 
 # ---------- helpers ----------
 
 function Say($msg, $color = "Cyan") { Write-Host ">> $msg" -ForegroundColor $color }
 function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
+
+# Anade una linea JSON a metric.log (crea el archivo si no existe). UTF-8 sin BOM.
+function Append-MetricLine([string]$Line) {
+    if (-not $Line) { return }
+    [System.IO.File]::AppendAllText($MetricLog, $Line + "`n", (New-Object System.Text.UTF8Encoding($false)))
+}
 
 # Lee una clave de un .properties (maneja el escapado de Windows: C\:\\Users\\...)
 function Get-Prop($file, $key) {
@@ -175,6 +183,18 @@ function Cmd-Help {
                       pegado en un solo markdown; usa Chrome DevTools Protocol via adb;
                       sirve como contexto para la IA)
     clear            Borra los datos de la app (sesion Discord, storage, etc.)
+
+  Metricas de rendimiento (solo dev; NO toca el APK ni patch.js)
+    metrics          Graba FPS/jank/heap/canvas/PSS/CPU/temp a .\metric.log mientras
+                     juegas. Ctrl+C para parar. Opcional: segundos de sondeo (2-30):
+                       .\dev metrics 2
+                     metrics.js se inyecta por CDP solo durante el comando; requiere
+                     build debug con el movil conectado y la app en pantalla.
+    metrics-mark     Anota un evento con hora en metric.log (desde OTRA consola
+                     mientras corre "metrics"):
+                       .\dev metrics-mark inicio combate
+    metrics-view     Resumen + hallazgos automaticos de la ultima sesion grabada
+                     (todas las sesiones:  .\dev metrics-view all )
 
   Dispositivo
     devices          Lista dispositivos adb
@@ -752,6 +772,691 @@ function Cmd-Connect {
 
 function Cmd-Disconnect { Setup-Env; & adb disconnect }
 
+# ==============================================================================
+#  METRICAS DE RENDIMIENTO (solo dev)
+# ==============================================================================
+#  Graba en .\metric.log (JSON-lines) todo lo necesario para diagnosticar el
+#  "bajon de FPS que empeora con el tiempo" en combate:
+#
+#   - EN PAGINA (metrics.js, inyectado por CDP como shot-html, SOLO mientras
+#     corre este comando): FPS, peor segundo, jank (p95/max de separacion entre
+#     frames), ms de ejecucion de los callbacks rAF, long tasks, heap JS
+#     (performance.memory), GCs, nodos DOM, no+MB de canvas (backing-store),
+#     timers y listeners activos (leaks), memoria WebAssembly del emulador,
+#     createImageBitmap/AudioBufferSource/AudioContext/WebSocket acumulados,
+#     errores JS y perdida de contexto WebGL.
+#   - NATIVAS (adb, cada poll): PSS total y Graphics (GPU) via dumpsys
+#     meminfo, CPU de la app y del renderer, temperatura de bateria, estado
+#     termico, frecuencias actuales de CPU (throttling) y janky% de la UI.
+#
+#  No modifica el APK, no toca patch.js, y en produccion no existe: el
+#  colector vive solo en la pagina mientras el comando esta corriendo.
+#
+#  Uso:
+#    .\dev metrics              (sondeo cada 5s; Ctrl+C para terminar)
+#    .\dev metrics 2            (sondeo cada 2s, mas fino)
+#    .\dev metrics-mark texto   (anotar "inicio combate", etc., en otra consola)
+#    .\dev metrics-view         (resumen + hallazgos al terminar)
+# ==============================================================================
+function Cmd-Metrics {
+    Setup-Env; Require-Device
+
+    # Segundos de sondeo (2..30, default 5)
+    $pollSec = 5
+    if ($Rest -and $Rest.Count -gt 0) {
+        $n = 0
+        if ([int]::TryParse($Rest[0], [ref]$n) -and $n -ge 2 -and $n -le 30) { $pollSec = $n }
+    }
+
+    if (-not (Test-Path $MetricsJs)) { Fail "No existe $MetricsJs" }
+    $metricsSrc = [System.IO.File]::ReadAllText($MetricsJs)
+
+    # --- 1) la app debe estar corriendo ---
+    $procId = ((& adb shell pidof $Package) | Out-String).Trim()
+    if (-not $procId) {
+        Say "La app no esta corriendo, la abro..." "Yellow"
+        & adb shell am start -n $Activity | Out-Null
+        $ok = $false
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 700
+            $procId = ((& adb shell pidof $Package) | Out-String).Trim()
+            if ($procId) { $ok = $true; break }
+        }
+        if (-not $ok) { Fail "No pude arrancar la app." }
+    }
+    $procId = ($procId -split "\s+")[0]
+    & adb logcat -c 2>$null
+
+    # Offset de reloj PC vs movil (para correlacionar marcas con muestras)
+    $clockOff = 0
+    try {
+        $devNow = [double](((& adb shell date +%s) | Out-String).Trim())
+        if ($devNow -gt 0) { $clockOff = [Math]::Round([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $devNow * 1000) }
+    } catch {}
+
+    # Cabecera de sesion
+    $model = ""; $rel = ""
+    try {
+        $model = ((& adb shell getprop ro.product.model) | Out-String).Trim()
+        $rel   = ((& adb shell getprop ro.build.version.release) | Out-String).Trim()
+    } catch {}
+    Append-MetricLine (@{
+        type = "session"; t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        device = $model; android = $rel; package = $Package; pid = [int]$procId
+        pollSec = $pollSec; clockOffsetMs = $clockOff; tool = "dev-metrics v1"
+    } | ConvertTo-Json -Compress)
+
+    # --- 2) mini cliente CDP (mismo canal que shot-html) ---
+    $script:ws       = $null
+    $script:cdpId    = 0
+    $script:fwdPort  = 0
+    $script:pageUrl  = ""
+    $script:lastJsId = 0
+
+    function Cdp-Teardown {
+        try {
+            if ($script:ws -and $script:ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+                $null = $script:ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, "", [System.Threading.CancellationToken]::None)
+            }
+        } catch {}
+        $script:ws = $null
+        try {
+            if ($script:fwdPort -gt 0) { & adb forward --remove tcp:$($script:fwdPort) 2>$null }
+        } catch {}
+        $script:fwdPort = 0
+    }
+
+    function Cdp-Connect {
+        # Conecta el WebSocket a la pagina del juego. Devuelve $true si lo logro.
+        Cdp-Teardown
+        $p = ((& adb shell pidof $Package) | Out-String).Trim()
+        if (-not $p) { return $false }
+        $p = ($p -split "\s+")[0]
+        $unixOut = (& adb shell cat /proc/net/unix) -join "`n"
+        $socketName = $null
+        $cand = "webview_devtools_remote_$p"
+        if ($unixOut -match [regex]::Escape($cand)) { $socketName = $cand }
+        elseif ($unixOut -match "(webview_devtools_remote\S+)") { $socketName = $Matches[1] }
+        if (-not $socketName) { return $false }
+
+        $tl = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $tl.Start(); $port = ($tl.LocalEndpoint).Port; $tl.Stop()
+        & adb forward tcp:$port localabstract:$socketName | Out-Null
+        $script:fwdPort = $port
+        try {
+            $pages = (Invoke-WebRequest "http://localhost:$port/json" -UseBasicParsing -TimeoutSec 5).Content | ConvertFrom-Json
+            # Preferir SIEMPRE la pagina del juego (el popup OAuth de Discord
+            # tambien aparece como page y no queremos medirlo a el).
+            $page = $pages | Where-Object { $_.type -eq "page" -and "$($_.url)" -match "ffta2\.dev" } | Select-Object -First 1
+            if (-not $page) { $page = $pages | Where-Object { $_.type -eq "page" } | Select-Object -First 1 }
+            if (-not $page) { return $false }
+            $script:pageUrl = [string]$page.url
+            if (-not $page.webSocketDebuggerUrl) { return $false }
+            $ws = New-Object System.Net.WebSockets.ClientWebSocket
+            $connected = $ws.ConnectAsync([Uri]$page.webSocketDebuggerUrl, [System.Threading.CancellationToken]::None).Wait(8000)
+            if (-not $connected -or $ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) { return $false }
+            $script:ws = $ws
+            $script:cdpId = 0
+            $null = Cdp-SendRecv "Runtime.enable" @{}
+            return $true
+        } catch { return $false }
+    }
+
+    function Cdp-Send([string]$method, $params) {
+        $script:cdpId++
+        $msg = @{ id = $script:cdpId; method = $method; params = $params } | ConvertTo-Json -Depth 20 -Compress
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($msg)
+        # Wait(5000): un socket muerto no debe colgar la sesion entera
+        $ok = $script:ws.SendAsync([ArraySegment[byte]]::new($bytes), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, [System.Threading.CancellationToken]::None).Wait(5000)
+        if (-not $ok) { throw "CDP send timeout (socket muerto?)" }
+        return $script:cdpId
+    }
+
+    function Cdp-Recv {
+        $ms  = New-Object System.IO.MemoryStream
+        $buf = New-Object byte[] 65536
+        $seg = [ArraySegment[byte]]::new($buf)
+        # Receive con limite de tiempo: un renderer muerto puede dejar la
+        # operacion colgada para siempre (ni el CancellationToken la desbloquea).
+        # Wait(8000) devuelve $false al vencer -> Abort() corta el socket y
+        # la sesion se recupera en el siguiente ciclo reconectando por CDP.
+        do {
+            $task = $script:ws.ReceiveAsync($seg, [System.Threading.CancellationToken]::None)
+            if (-not $task.Wait(8000)) {
+                try { $script:ws.Abort() } catch {}
+                throw "CDP recv timeout (socket muerto)"
+            }
+            $r = $task.Result
+            $ms.Write($buf, 0, $r.Count)
+        } while (-not $r.EndOfMessage)
+        $ms.Position = 0
+        $sr = New-Object System.IO.StreamReader($ms, [System.Text.Encoding]::UTF8)
+        return ($sr.ReadToEnd() | ConvertFrom-Json)
+    }
+
+    function Cdp-SendRecv([string]$method, $params) {
+        $id = Cdp-Send $method $params
+        while ($true) {
+            $resp = Cdp-Recv
+            if ($resp.id -and $resp.id -eq $id) { return $resp }
+        }
+    }
+
+    function Cdp-Eval([string]$expr) {
+        $r = Cdp-SendRecv "Runtime.evaluate" @{ expression = $expr; returnByValue = $true; awaitPromise = $true }
+        if ($r.result.exceptionDetails) { throw ("CDP evaluate: " + $r.result.exceptionDetails.text) }
+        return $r.result.result.value
+    }
+
+    function Inject-Metrics {
+        try {
+            $expr = "window.__FFTA2_METRICS_OPTS={startId:$($script:lastJsId)};(" + $metricsSrc + ")(window.__FFTA2_METRICS_OPTS)"
+            return Cdp-Eval $expr
+        } catch { return $null }
+    }
+
+    # Reconstruye una linea JSON con "type" fijo (conserva el resto de campos)
+    function ConvertTo-MetricJson($Obj, [string]$TypeName) {
+        $o = [ordered]@{}
+        $o["type"] = $TypeName
+        if ($Obj -is [string]) { $o["raw"] = $Obj }
+        else {
+            foreach ($p in $Obj.PSObject.Properties) {
+                if ($p.Name -ne "type") { $o[$p.Name] = $p.Value }
+            }
+        }
+        return ($o | ConvertTo-Json -Depth 6 -Compress)
+    }
+
+    # Escribe una muestra/ev js si su id es nuevo (dedup entre canal CDP y logcat)
+    function Save-JsObj($Obj) {
+        if ($null -eq $Obj) { return $false }
+        try {
+            $oid = [int]$Obj.id
+            if ($oid -gt $script:lastJsId) {
+                $script:lastJsId = $oid
+                $tn = "js"
+                if ("$($Obj.type)" -eq "ev") { $tn = "ev" }
+                Append-MetricLine (ConvertTo-MetricJson $Obj $tn)
+                return $true
+            }
+        } catch {}
+        return $false
+    }
+
+    Say "Grabando metricas en $MetricLog (sondeo cada ${pollSec}s). Ctrl+C para terminar."
+    Say "JUEGA y reproduce el bajon de FPS; la sesion sigue grabando mientras juegas."
+    Say "Marca eventos desde OTRA consola:   .\dev metrics-mark inicio combate"
+    Say "Pantalla siempre encendida (opc.):   adb shell svc power stayon usb"
+    Say "OJO: si minimizas o bloqueas el telefono la app se cierra y la sesion termina." "Yellow"
+
+    $injected   = $false
+    $missStreak = 0
+    $deadStreak = 0
+    $totalJs = 0; $totalEv = 0; $totalNat = 0
+    $lastSample = $null
+    $lastNat = $null
+    $sw = New-Object System.Diagnostics.Stopwatch
+    $sw.Start()
+
+    try {
+        while ($true) {
+            $t0 = $sw.ElapsedMilliseconds
+
+            # --- 1) la app sigue viva? ---
+            $pidNow = ((& adb shell pidof $Package) | Out-String).Trim()
+            if (-not $pidNow) {
+                $deadStreak++
+                if ($deadStreak -ge 3) {
+                    Say "La app se cerro (minimizada, pantalla bloqueada o crash). Fin de la sesion." "Yellow"
+                    break
+                }
+            } else { $deadStreak = 0 }
+
+            # --- 2) inyectar / drenar por CDP (canal primario) ---
+            if ($pidNow) {
+                if (-not $injected) {
+                    if (-not $script:ws -or $script:ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) {
+                        $null = Cdp-Connect
+                    }
+                    if ($script:ws -and $script:ws.State -eq [System.Net.WebSockets.WebSocketState]::Open -and $script:pageUrl -match "ffta2\.dev") {
+                        $envVal = Inject-Metrics
+                        if ($envVal) {
+                            $injected = $true
+                            Append-MetricLine (ConvertTo-MetricJson $envVal "env")
+                            Say "metrics.js inyectado en: $($script:pageUrl)" "Green"
+                        }
+                    }
+                }
+                if ($injected) {
+                    try {
+                        $drainVal = Cdp-Eval "(function(){var m=window.__ffta2Metrics;if(!m||!m.running)return 'missing';return JSON.stringify(m.drain())})()"
+                        if ("$drainVal" -eq "missing") {
+                            $missStreak++
+                            if ($missStreak -ge 2) {
+                                $injected = $false
+                                $script:ws = $null
+                                $missStreak = 0
+                                Say "La pagina se recargo: re-inyectando metrics.js..." "Yellow"
+                            }
+                        } elseif ($drainVal) {
+                            $missStreak = 0
+                            $arr = $null
+                            try { $arr = $drainVal | ConvertFrom-Json } catch {}
+                            if ($arr) {
+                                foreach ($s in @($arr)) {
+                                    if (Save-JsObj $s) {
+                                        if ("$($s.type)" -eq "ev") { $totalEv++ }
+                                        else { $lastSample = $s; $totalJs++ }
+                                    }
+                                }
+                            }
+                        } else { $missStreak = 0 }
+                    } catch {
+                        # WebSocket roto (renderer muerto / pagina recargada):
+                        # reconectar en la proxima vuelta
+                        $script:ws = $null
+                        $injected = $false
+                    }
+                }
+            }
+
+            # --- 3) canal de respaldo: consola de la pagina via logcat ---
+            try {
+                $lc = & adb logcat -d -v epoch -s chromium:I
+                foreach ($ln in @($lc)) {
+                    if (-not $ln) { continue }
+                    $sln = "$ln"
+                    if ($sln.IndexOf("ffta2-metrics") -lt 0) { continue }
+                    # formato: <epoch> I/chromium( pid): [INFO:CONSOLE(n)] "<msg>", source: ...
+                    $i = $sln.IndexOf("] ")
+                    if ($i -lt 0) { continue }
+                    $rest = $sln.Substring($i + 2).Trim()
+                    if (-not $rest.StartsWith('"')) { continue }
+                    $si = $rest.LastIndexOf('", source:')
+                    if ($si -ge 0) { $rest = $rest.Substring(0, $si + 1) }
+                    if ($rest.Length -lt 2) { continue }
+                    $inner = $rest.Substring(1, $rest.Length - 2)
+                    $payload = $null
+                    try { $payload = ('"' + $inner + '"') | ConvertFrom-Json } catch {}
+                    if (-not $payload) { continue }
+                    $payload = "$payload"
+                    if (-not $payload.StartsWith("[ffta2-metrics]")) { continue }
+                    $obj = $null
+                    try { $obj = $payload.Substring(15) | ConvertFrom-Json } catch {}
+                    if ($obj) {
+                        if (Save-JsObj $obj) {
+                            if ("$($obj.type)" -eq "ev") { $totalEv++ }
+                            else { $lastSample = $obj; $totalJs++ }
+                        }
+                    }
+                }
+            } catch {}
+
+            # --- 4) sondas nativas (memoria, cpu, temperatura, frecuencias) ---
+            $nat = [ordered]@{ type = "native"; t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+            if ($pidNow) {
+                try {
+                    $mem = (& adb shell dumpsys meminfo $Package) -join "`n"
+                    $pss = 0; $gfx = 0; $jav = 0; $nheap = 0
+                    foreach ($m in [regex]::Matches($mem, "TOTAL PSS:\s+(\d+)")) { $pss += [double]$m.Groups[1].Value }
+                    if ($pss -eq 0) {
+                        foreach ($m in [regex]::Matches($mem, "(?m)^\s*TOTAL\s+(\d+)")) { $pss += [double]$m.Groups[1].Value }
+                    }
+                    foreach ($m in [regex]::Matches($mem, "Graphics:\s+(\d+)"))  { $gfx   += [double]$m.Groups[1].Value }
+                    foreach ($m in [regex]::Matches($mem, "Java Heap:\s+(\d+)")) { $jav   += [double]$m.Groups[1].Value }
+                    foreach ($m in [regex]::Matches($mem, "Native Heap:\s+(\d+)")) { $nheap += [double]$m.Groups[1].Value }
+                    $nat["pss"]   = [math]::Round($pss / 1024, 1)
+                    $nat["gfx"]   = [math]::Round($gfx / 1024, 1)
+                    $nat["jav"]   = [math]::Round($jav / 1024, 1)
+                    $nat["nheap"] = [math]::Round($nheap / 1024, 1)
+                } catch {}
+                try {
+                    $cpu = (& adb shell dumpsys cpuinfo) -join "`n"
+                    $tot = 0.0; $top = ""
+                    foreach ($m in [regex]::Matches($cpu, "(?m)^\s*([\d.]+)%\s+\d+/(com\.ffta2\.wrapper\S*):")) {
+                        $v = [double]$m.Groups[1].Value
+                        $tot += $v
+                        if ($v -gt 0 -and $m.Groups[2].Value -ne $Package -and $top -eq "") {
+                            $top = "$($m.Groups[2].Value) $v%"
+                        }
+                    }
+                    $nat["cpu"] = [math]::Round($tot, 1)
+                    if ($top) { $nat["cpuTop"] = $top }
+                } catch {}
+                try {
+                    $bat = (& adb shell dumpsys battery) -join "`n"
+                    $m2 = [regex]::Match($bat, "temperature:\s+(\d+)")
+                    if ($m2.Success) { $nat["temp"] = [math]::Round([double]$m2.Groups[1].Value / 10.0, 1) }
+                } catch {}
+                try {
+                    $th = (& adb shell dumpsys thermalservice) -join "`n"
+                    $m3 = [regex]::Match($th, "(?i)thermal\s*status[:\s=]+(none|light|moderate|severe|critical|emergency)")
+                    if ($m3.Success) { $nat["thm"] = $m3.Groups[1].Value.ToLower() }
+                } catch {}
+                try {
+                    $fq = & adb shell 'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do cat $f 2>/dev/null; done'
+                    $fs = @()
+                    foreach ($l in @($fq)) {
+                        $vv = 0
+                        $tt = "$l".Trim()
+                        if ([int]::TryParse($tt, [ref]$vv) -and $vv -gt 0) { $fs += $vv }
+                    }
+                    if ($fs.Count -gt 0) {
+                        $nat["fmin"] = ($fs | Measure-Object -Minimum).Minimum
+                        $nat["fmax"] = ($fs | Measure-Object -Maximum).Maximum
+                    }
+                } catch {}
+                try {
+                    $gx = (& adb shell dumpsys gfxinfo $Package) -join "`n"
+                    $m4 = [regex]::Match($gx, "Janky frames:\s+\d+\s+\(([\d.]+)%\)")
+                    if ($m4.Success) { $nat["janky"] = [double]$m4.Groups[1].Value }
+                    $m5 = [regex]::Match($gx, "95th percentile:\s+([\d.]+)ms")
+                    if ($m5.Success) { $nat["p95"] = [double]$m5.Groups[1].Value }
+                } catch {}
+            }
+            Append-MetricLine ($nat | ConvertTo-Json -Depth 4 -Compress)
+            $totalNat++
+            $lastNat = $nat
+
+            # --- 5) status en consola ---
+            $el = [int]($sw.ElapsedMilliseconds / 1000)
+            $ts = [TimeSpan]::FromSeconds($el)
+            $stat = "(esperando datos js...)"
+            if ($lastSample) {
+                $stat = "fps $($lastSample.fps) (min $($lastSample.f1)) | rAF $($lastSample.rms)ms | heap $($lastSample.hu)MB | canvas $($lastSample.cvmb)MB"
+            }
+            $natTxt = ""
+            if ($lastNat) {
+                $natTxt = " | PSS $($lastNat['pss'])MB | cpu $($lastNat['cpu'])%"
+                if ($lastNat['temp']) { $natTxt += " | $($lastNat['temp'])C" }
+                if ($lastNat['fmax']) { $natTxt += " | $($lastNat['fmax'])kHz" }
+            }
+            Say ("t+{0:00}:{1:00} | js:{2} ev:{3} nat:{4} | {5}{6}" -f $ts.Minutes, $ts.Seconds, $totalJs, $totalEv, $totalNat, $stat, $natTxt) "DarkGray"
+
+            # --- 6) dormir lo que falta del ciclo ---
+            $spent  = $sw.ElapsedMilliseconds - $t0
+            $sleepMs = ($pollSec * 1000) - $spent
+            if ($sleepMs -lt 300) { $sleepMs = 300 }
+            Start-Sleep -Milliseconds $sleepMs
+        }
+    }
+    finally {
+        Cdp-Teardown
+        Append-MetricLine (@{
+            type = "sessionEnd"; t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            js = $totalJs; ev = $totalEv; native = $totalNat
+            durSec = [int]($sw.ElapsedMilliseconds / 1000)
+        } | ConvertTo-Json -Compress)
+        Say ""
+        Say "Sesion cerrada: $totalJs muestras js + $totalEv eventos + $totalNat nativas -> $MetricLog" "Green"
+        Say "Resumen rapido:  .\dev metrics-view"
+        Say "Para el analisis fino, entrega metric.log completo a tu IA."
+    }
+}
+
+<#
+ metrics-mark
+ -----------
+ Anota un evento con su hora en metric.log (ej. "inicio combate", "bajon",
+ "fin de combate"). Usalo desde OTRA consola mientras corre ".\dev metrics".
+#>
+function Cmd-MetricsMark {
+    if (-not $Rest -or $Rest.Count -eq 0) {
+        Fail "Uso: .\dev metrics-mark texto-del-evento   (p.ej.  .\dev metrics-mark inicio combate)"
+    }
+    $label = ($Rest -join " ")
+    Append-MetricLine (@{
+        type = "mark"; t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); label = $label
+    } | ConvertTo-Json -Compress)
+    Say "Marca anotada en metric.log: '$label'" "Green"
+}
+
+<#
+ metrics-view
+ ------------
+ Resumen de la(s) sesion(es) de metric.log: linea de tiempo agregada (~30s)
+ + hallazgos automaticos (caida de FPS, crecimiento de heap/PSS/GPU,
+ throttling termico, leaks de timers/listeners/DOM, etc).
+ Uso:  .\dev metrics-view         (ultima sesion)
+       .\dev metrics-view all     (todas las sesiones)
+#>
+function Cmd-MetricsView {
+    if (-not (Test-Path $MetricLog)) { Fail "No existe $MetricLog. Graba una sesion con .\dev metrics primero." }
+
+    $objs = [System.Collections.Generic.List[object]]::new()
+    foreach ($ln in (Get-Content $MetricLog -Encoding UTF8)) {
+        $t = $null
+        if ($ln -and $ln.Trim()) {
+            try { $t = $ln | ConvertFrom-Json } catch {}
+        }
+        if ($t) { $objs.Add($t) }
+    }
+    if ($objs.Count -eq 0) { Fail "metric.log esta vacio o no se pudo leer." }
+
+    # Separar sesiones (cada linea type=session abre una)
+    $sessions = [System.Collections.Generic.List[object]]::new()
+    $curHdr = $null
+    $cur = [System.Collections.Generic.List[object]]::new()
+    foreach ($o in $objs) {
+        if ("$($o.type)" -eq "session") {
+            if ($null -ne $curHdr) { $sessions.Add(@{ hdr = $curHdr; objs = $cur }) }
+            $curHdr = $o
+            $cur = [System.Collections.Generic.List[object]]::new()
+        } elseif ($null -ne $curHdr) {
+            $cur.Add($o)
+        }
+    }
+    if ($null -ne $curHdr) { $sessions.Add(@{ hdr = $curHdr; objs = $cur }) }
+    if ($sessions.Count -eq 0) { Fail "No encontre ninguna sesion (falta la linea type=session)." }
+
+    $viewAll = $false
+    if ($Rest -and $Rest.Count -gt 0 -and "$($Rest[0])".ToLower() -eq "all") { $viewAll = $true }
+
+    $idx0 = 0; $idx1 = $sessions.Count - 1
+    if (-not $viewAll) { $idx0 = $idx1 }
+    for ($si = $idx0; $si -le $idx1; $si++) {
+        Show-MetricsSession ($sessions[$si]) ($si + 1) ($sessions.Count)
+    }
+}
+
+function Show-MetricsSession($S, [int]$Num, [int]$Total) {
+    function AvgProp($Arr, [string]$Prop) {
+        $vals = @($Arr | ForEach-Object { $_.$Prop } | Where-Object { $null -ne $_ })
+        if ($vals.Count -eq 0) { return $null }
+        return ($vals | Measure-Object -Average).Average
+    }
+    function FirstProp($Arr, [string]$Prop) {
+        foreach ($x in $Arr) { if ($null -ne $x.$Prop) { return $x.$Prop } }
+        return $null
+    }
+    function LastProp($Arr, [string]$Prop) {
+        $v = $null
+        foreach ($x in $Arr) { if ($null -ne $x.$Prop) { $v = $x.$Prop } }
+        return $v
+    }
+    function Out-Finding($msg, $hot) {
+        if ($hot) { Say ("  [!] " + $msg) "Yellow" }
+        else      { Say ("  [ ] " + $msg) "DarkGray" }
+    }
+
+    $hdr   = $S.hdr
+    $items = @($S.objs)
+    $js    = @($items | Where-Object { "$($_.type)" -eq "js" })
+    $nat   = @($items | Where-Object { "$($_.type)" -eq "native" })
+    $evs   = @($items | Where-Object { "$($_.type)" -eq "ev" })
+    $marks = @($items | Where-Object { "$($_.type)" -eq "mark" })
+
+    $when = ""
+    try { $when = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$hdr.t).LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss") } catch {}
+    Say ("=== Sesion $Num/$Total : $when  ($($hdr.device), Android $($hdr.android), pid $($hdr.pid)) ===") "Cyan"
+    if ($js.Count -eq 0) {
+        Say "  (sin muestras js en esta sesion)"
+        Say ""
+        return
+    }
+
+    $t0 = [long]$hdr.t
+    $durMin = [math]::Round(([double]($js[$js.Count - 1].t) - $t0) / 60000.0, 1)
+    Say ("Duracion: $durMin min | muestras js: $($js.Count) | nativas: $($nat.Count) | eventos: $($evs.Count) | sondeo: $($hdr.pollSec)s")
+
+    # --- marcas y eventos ---
+    foreach ($mk in $marks) {
+        $sec = [int](([double]$mk.t - $t0) / 1000)
+        Say ("  MARCA  t+{0:00}:{1:00}  {2}" -f ([math]::Floor($sec / 60)), ($sec % 60), $mk.label) "Yellow"
+    }
+    $wasmGrows = @($evs | Where-Object { "$($_.ev)" -eq "wasm-grow" })
+    if ($wasmGrows.Count -gt 0) {
+        Say ("  EVENTO wasm-grow x$($wasmGrows.Count) (ultimo: $($wasmGrows[$wasmGrows.Count-1].kb) KB)") "Yellow"
+    }
+    $ctxLost = @($evs | Where-Object { "$($_.ev)" -eq "webglcontextlost" })
+    if ($ctxLost.Count -gt 0) { Say "  EVENTO webglcontextlost x$($ctxLost.Count) (GPU reinicio el contexto)" "Yellow" }
+    $jsErr = @($evs | Where-Object { "$($_.ev)" -eq "js-error" })
+    if ($jsErr.Count -gt 0) { Say ("  EVENTO js-error x$($jsErr.Count) (ej: $($jsErr[0].msg))") "Yellow" }
+
+    # --- linea de tiempo agregada (~30s por fila) ---
+    Say ""
+    Say ("{0,-7} {1,10} {2,4} {3,7} {4,8} {5,7} {6,6} {7,6} {8,9}" -f "t+", "fps(min)", "lt", "heapMB", "pssMB", "gfxMB", "cpu%", "tempC", "MHz-max")
+    $bucketMs = 30000
+    $maxBucket = [int](([double]($js[$js.Count - 1].t) - $t0) / $bucketMs) + 1
+    for ($bi = 0; $bi -le $maxBucket; $bi++) {
+        $bStart = $bi * $bucketMs
+        $bEnd   = $bStart + $bucketMs
+        $bj = @($js | Where-Object { (([double]$_.t - $t0) -ge $bStart) -and (([double]$_.t - $t0) -lt $bEnd) })
+        if ($bj.Count -eq 0) { continue }
+        $bn = @($nat | Where-Object { (([double]$_.t - $t0) -ge $bStart) -and (([double]$_.t - $t0) -lt $bEnd) })
+        $fpsAvg = [math]::Round((AvgProp $bj "fps"), 0)
+        $fpsMin = [math]::Round((AvgProp $bj "f1"), 0)
+        $ltSum  = 0
+        foreach ($x in $bj) { if ($null -ne $x.lt) { $ltSum += [int]$x.lt } }
+        $huLast = LastProp $bj "hu"
+        $pssV = ""; $gfxV = ""; $cpuV = ""; $tmpV = ""; $fxV = ""
+        if ($bn.Count -gt 0) {
+            $pssV = [math]::Round((AvgProp $bn "pss"), 0)
+            $gfxV = [math]::Round((AvgProp $bn "gfx"), 0)
+            $cpuV = [math]::Round((AvgProp $bn "cpu"), 0)
+            $tmpV = [math]::Round((AvgProp $bn "temp"), 1)
+            $fxA  = AvgProp $bn "fmax"
+            if ($fxA) { $fxV = [math]::Round($fxA / 1000, 0) }
+        }
+        $sec = [int]($bStart / 1000)
+        Say ("{0,-7} {1,10} {2,4} {3,7} {4,8} {5,7} {6,6} {7,6} {8,9}" -f `
+            ("{0:00}:{1:00}" -f ([math]::Floor($sec / 60)), ($sec % 60)), `
+            ("$fpsAvg ($fpsMin)"), $ltSum, $huLast, $pssV, $gfxV, $cpuV, $tmpV, $fxV) "White"
+    }
+
+    # --- hallazgos ---
+    Say ""
+    Say "Hallazgos ([!] = relevante):" "Cyan"
+    $n = $js.Count
+    $half = [Math]::Max(1, [int]($n / 2))
+    $firstJs = @($js | Select-Object -First $half)
+    $lastJs  = @($js | Select-Object -Last  $half)
+
+    $fpsA = [math]::Round((AvgProp $firstJs "fps"), 1); $fpsB = [math]::Round((AvgProp $lastJs "fps"), 1)
+    $drop = 0
+    if ($fpsA -and $fpsA -gt 0) { $drop = [math]::Round((($fpsA - $fpsB) / $fpsA) * 100, 0) }
+    Out-Finding ("FPS: media 1a mitad $fpsA -> 2a mitad $fpsB ($drop%)") ($drop -ge 20)
+
+    $f1A = [math]::Round((AvgProp $firstJs "f1"), 1); $f1B = [math]::Round((AvgProp $lastJs "f1"), 1)
+    $drop1 = 0
+    if ($f1A -and $f1A -gt 0) { $drop1 = [math]::Round((($f1A - $f1B) / $f1A) * 100, 0) }
+    Out-Finding ("Peor segundo (f1): $f1A -> $f1B ($drop1%)") ($drop1 -ge 25)
+
+    $rmsA = [math]::Round((AvgProp $firstJs "rms"), 1); $rmsB = [math]::Round((AvgProp $lastJs "rms"), 1)
+    $rmsGrow = 0
+    if ($rmsA -and $rmsA -gt 0) { $rmsGrow = [math]::Round(($rmsB / $rmsA) * 100, 0) }
+    Out-Finding ("Trabajo por frame (ms rAF): $rmsA -> $rmsB por ventana ($rmsGrow%)") (($rmsGrow -ge 150) -and ($rmsB -gt 5))
+
+    $huA = FirstProp $js "hu"; $huB = LastProp $js "hu"
+    $heapSlope = 0
+    if ($null -ne $huA -and $huA -ge 0 -and $null -ne $huB -and $durMin -gt 0) {
+        $heapSlope = [math]::Round(($huB - $huA) / $durMin, 1)
+    }
+    if ($null -ne $huA -and $huA -ge 0) {
+        Out-Finding ("Heap JS: $huA -> $huB MB ($heapSlope MB/min)") ($heapSlope -ge 1)
+    }
+
+    $domA = FirstProp $js "dom"; $domB = LastProp $js "dom"
+    if ($null -ne $domA -and $domA -gt 0) {
+        Out-Finding ("Nodos DOM: $domA -> $domB") (($domB - $domA) -gt 200)
+    }
+
+    $cvA = FirstProp $js "cvmb"; $cvB = LastProp $js "cvmb"
+    if ($null -ne $cvA -and $cvA -ge 0) {
+        Out-Finding ("Canvas backing-store: $cvA -> $cvB MB") (($cvB - $cvA) -gt 20)
+    }
+
+    $tsA = FirstProp $js "ts"; $tsB = LastProp $js "ts"
+    $tiA = FirstProp $js "ti"; $tiB = LastProp $js "ti"
+    if ($null -ne $tsA) {
+        Out-Finding ("Timers activos (setTimeout/interval): $tsA/$tiA -> $tsB/$tiB") ((($tsB - $tsA) -gt 10) -or (($tiB - $tiA) -gt 5))
+    }
+
+    $lnA = FirstProp $js "ln"; $lnB = LastProp $js "ln"
+    if ($null -ne $lnA) {
+        Out-Finding ("Listeners netos: $lnA -> $lnB") (($lnB - $lnA) -gt 100)
+    }
+
+    $wmbA = FirstProp $js "wmb"; $wmbB = LastProp $js "wmb"
+    if ($null -ne $wmbA -and $wmbA -ge 0) {
+        Out-Finding ("Memoria WASM del emulador: $wmbA -> $wmbB MB") (($wmbB - $wmbA) -gt 8)
+    }
+
+    $gcTotal = 0
+    foreach ($x in $js) { if ($null -ne $x.gc) { $gcTotal += [int]$x.gc } }
+    Out-Finding ("GCs mayores detectados: $gcTotal") ($gcTotal -gt ($n / 3))
+
+    $tempA = $null; $tempB = $null; $fxDrop = 0; $pssSlope = 0
+    if ($nat.Count -gt 0) {
+        $halfN = [Math]::Max(1, [int]($nat.Count / 2))
+        $firstNat = @($nat | Select-Object -First $halfN)
+        $lastNat  = @($nat | Select-Object -Last  $halfN)
+
+        $pssA = [math]::Round((AvgProp $firstNat "pss"), 0); $pssB = [math]::Round((AvgProp $lastNat "pss"), 0)
+        if ($pssA -and $durMin -gt 0) { $pssSlope = [math]::Round(($pssB - $pssA) / $durMin, 1) }
+        if ($pssA) { Out-Finding ("PSS total: $pssA -> $pssB MB ($pssSlope MB/min)") ($pssSlope -ge 5) }
+
+        $gfxA = [math]::Round((AvgProp $firstNat "gfx"), 0); $gfxB = [math]::Round((AvgProp $lastNat "gfx"), 0)
+        $gfxSlope = 0
+        if ($gfxA -and $durMin -gt 0) { $gfxSlope = [math]::Round(($gfxB - $gfxA) / $durMin, 1) }
+        if ($gfxA) { Out-Finding ("Memoria Graphics/GPU: $gfxA -> $gfxB MB ($gfxSlope MB/min)") ($gfxSlope -ge 2) }
+
+        $cpuA = [math]::Round((AvgProp $firstNat "cpu"), 1); $cpuB = [math]::Round((AvgProp $lastNat "cpu"), 1)
+        if ($cpuA -ne $null) { Out-Finding ("CPU (app+renderer): $cpuA% -> $cpuB%") (($cpuB - $cpuA) -ge 10) }
+
+        $tempA = FirstProp $nat "temp"; $tempB = LastProp $nat "temp"
+        if ($null -ne $tempA) { Out-Finding ("Temperatura bateria: $tempA -> $tempB C") (($tempB - $tempA) -ge 6) }
+
+        $fxA = [math]::Round((AvgProp $firstNat "fmax"), 0); $fxB = [math]::Round((AvgProp $lastNat "fmax"), 0)
+        if ($fxA -and $fxA -gt 0) {
+            $fxDrop = [math]::Round((($fxA - $fxB) / $fxA) * 100, 0)
+            Out-Finding ("Frecuencia CPU maxima: $fxA -> $fxB kHz (-$fxDrop%)") ($fxDrop -ge 20)
+        }
+
+        $thm = LastProp $nat "thm"
+        if ($thm -and $thm -ne "none") { Out-Finding ("Estado termico reportado: $thm") $true }
+    }
+
+    # --- pista de diagnostico ---
+    if (($drop -ge 20) -or ($drop1 -ge 25)) {
+        Say ""
+        Say "Pistas:" "Cyan"
+        if (($fxDrop -ge 20) -or (($null -ne $tempA) -and (($tempB - $tempA) -ge 6))) {
+            Say "  - FPS caen con temperatura subiendo y/o frecuencia CPU cayendo => throttling termico."
+        }
+        if (($heapSlope -ge 1) -or ($pssSlope -ge 5)) {
+            Say "  - La memoria crece de forma sostenida => posible leak (heap/DOM/GPU)."
+        }
+        if (($rmsGrow -ge 150) -or (($cpuA -ne $null) -and (($cpuB - $cpuA) -ge 10))) {
+            Say "  - El trabajo por frame crece => el juego/emulador acumula trabajo por frame."
+        }
+    }
+    Say ""
+    Say "Para el analisis fino entrega metric.log completo a tu IA." "DarkGray"
+    Say ""
+}
+
 # ---------- dispatch ----------
 
 switch ($Command.ToLower()) {
@@ -775,6 +1480,9 @@ switch ($Command.ToLower()) {
     "shot"       { Cmd-Shot }
     "shot-html"  { Cmd-ShotHtml }
     "clear"      { Cmd-Clear }
+    "metrics"      { Cmd-Metrics }
+    "metrics-mark" { Cmd-MetricsMark }
+    "metrics-view" { Cmd-MetricsView }
     "minify"     { Cmd-Minify }
     "sandbox"    { Cmd-Sandbox }
     "devices"    { Cmd-Devices }

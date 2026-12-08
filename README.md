@@ -170,6 +170,71 @@ chrome://inspect/#devices
 
 ---
 
+## Metrics tool (dev only)
+
+To diagnose performance problems (e.g. **"combat starts smooth, FPS tank after a few minutes"**) without touching the APK or `patch.js`. The collector (`metrics.js`, at the project root) is **injected via Chrome DevTools Protocol** (the same channel `shot-html` uses) only while the command runs; in production it simply does not exist.
+
+### Workflow
+
+1. Connect the phone over USB (or Wi-Fi with `dev.bat connect`), open the game and load your save.
+2. On the PC: `dev.bat metrics` (or `dev.bat metrics 2` for 2 s polling). You get one status line per cycle.
+3. **Play and reproduce the problem.** Optional: `adb shell svc power stayon usb` to keep the screen on.
+4. Mark key moments from **another** console: `dev.bat metrics-mark combat start`, `dev.bat metrics-mark fps drop`, etc.
+5. When done: **Ctrl+C**. Everything is in `metric.log` (project root, JSON-lines, accumulates across sessions).
+6. `dev.bat metrics-view` → timeline summary + automatic findings (FPS drop, memory growth, thermal throttling…).
+7. **Hand the full `metric.log` to your AI** for deep analysis; every field is documented below.
+
+> The session ends by itself if you close/minimize the app (minimize = quit). The command detects page reloads and dead renderers and recovers on its own.
+
+### What each field means
+
+**`js` samples** (one per ~5 s window, measured inside the page):
+
+| Field | Meaning |
+|-------|---------|
+| `fps` / `f1` | Average window FPS and **worst full second** (sporadic dips) |
+| `gp95` / `gmax` | 95th percentile and max inter-frame gap in ms (jank) |
+| `rn` / `rms` / `rmx` | rAF callback count and total/max execution ms → if `rms` grows over time, **per-frame work is growing** |
+| `lt` / `ltm` | Long tasks (>50 ms): count and total ms (main-thread stalls) |
+| `hu` / `ht` / `hl` | JS heap used/total/limit in MB; steady growth = **JS leak** |
+| `gc` | Major GCs detected in the window (sharp `hu` drops) |
+| `dom` | Total DOM nodes (growth = DOM leak) |
+| `cvn` / `cvmb` / `cvr` | Canvas count, backing-store MB (w·h·4) and whether any canvas **was resized** |
+| `ts` / `ti` | Active setTimeout/setInterval (growth = timer leak) |
+| `la` / `lr` / `ln` | Window add/removeEventListener + net (growth = listener leak) |
+| `wmb` / `wg` | Tracked WebAssembly memory in MB (the NDS emulator core!) and KB grown |
+| `ib` / `ab` / `ac` / `gl` | Cumulative: `createImageBitmap`, `AudioBufferSourceNode.start`, `AudioContext`, WebGL contexts created |
+| `wsn` / `wso` | Total / open WebSockets |
+| `med` / `res` | `audio\|video` elements and `performance.getEntriesByType('resource')` entries |
+| `vis` / `evs` | `visibilityState` and window events (visibility, `webglcontextlost`…) |
+| `pf` | Last FPS from `patch.js`'s meter (cross-check) |
+
+**`native` samples** (one per polling cycle, measured via adb):
+
+| Field | Meaning |
+|-------|---------|
+| `pss` / `gfx` / `jav` / `nheap` | Total PSS, **Graphics (GPU)** memory, Java Heap and Native Heap in MB (`dumpsys meminfo`) |
+| `cpu` / `cpuTop` | CPU % of the app + child processes; busiest child (`dumpsys cpuinfo`) |
+| `temp` | Battery temperature in °C (`dumpsys battery`) |
+| `thm` | Thermal status if the device reports one (none/light/moderate/…) |
+| `fmin` / `fmax` | Current per-core frequencies in kHz — **if `fmax` drops while `temp` rises, that's thermal throttling** |
+| `janky` / `p95` | Janky frames and 95th percentile of the native UI (`dumpsys gfxinfo`) |
+
+**Other lines:** `session` (device, pid, clock offset), `env` (initial snapshot: the patch's `canvasCheck()`, dpr, threads — handy to verify whether the DPR cap arrived in time), `ev` (events: `wasm-grow`, `js-error`, `webglcontextlost`, in-page marks) and `mark` (your manual marks).
+
+### Quick interpretation
+
+| Pattern in metric.log | Typical conclusion |
+|-----------------------|--------------------|
+| FPS drop + `fmax` falls + `temp` rises | **Thermal throttling** (chip protecting itself) |
+| FPS drop + `hu`/`pss`/`dom`/`ts` keep growing | **Leak** (JS, DOM, timers or listeners) |
+| FPS drop + `rms`/`lt` grow with stable memory | The game/emulator **accumulates per-frame work** |
+| `gfx` grows non-stop | **GPU texture leak** (canvas/WebGL not released) |
+| Repeated `wg` > 0 / `wmb` grows | The emulator grows its **WASM memory** (game state) |
+| `webglcontextlost` in `ev` | The GPU killed the context (GPU memory exhausted) |
+
+---
+
 ## How the bypass works
 
 `ffta2.dev` blocks mobile with ONE client-side condition:
@@ -236,6 +301,16 @@ It doesn't touch the `userAgent` (it only pins it to Chrome desktop in WebSettin
 | `sandbox`               | Starts the sandbox (`npm start`; runs `npm install` if missing). Accepts args: `dev.bat sandbox --shot` |
 | `shot-html-desktop`     | Dumps DOM+CSS+JS of `ffta2.dev` in desktop Chromium (Playwright) with `patch.js` injected. Useful for iterating without a phone |
 
+### Performance metrics (dev only; does **not** touch the APK or `patch.js`)
+
+| Command         | Description                                                  |
+|-----------------|--------------------------------------------------------------|
+| `metrics`       | Records FPS/jank/JS heap/canvas/PSS/CPU/temperature to `metric.log` while you play. Ctrl+C to stop. Optional: polling seconds (2–30): `dev.bat metrics 2` |
+| `metrics-mark`  | Writes a timestamped event into `metric.log`, from **another** console while `metrics` runs: `dev.bat metrics-mark combat start` |
+| `metrics-view`  | Summary + automatic findings for the last session (all of them: `dev.bat metrics-view all`) |
+
+See [Metrics tool](#metrics-tool-dev-only) below.
+
 ### Other
 
 | Command  | Description                                     |
@@ -257,6 +332,7 @@ It doesn't touch the `userAgent` (it only pins it to Chrome desktop in WebSettin
 | Cleartext traffic not permitted | Not applicable: the app only speaks HTTPS with `ffta2.dev`. `usesCleartextTraffic="true"` is in the Manifest just in case, but there's no plain HTTP anymore. |
 | Text in portrait is too small | In `patch.js`, lower `DESKTOP_WIDTH` to `1024`. Or pinch to zoom (`maximum-scale=4` with `LOCK_ZOOM: false`). |
 | Low FPS on entry-level (Galaxy A16, Mali-G52) | Verify that `MAX_DPR: 1.0` and `STRIP_BLENDS: true` are active in `patch.js`. Run `__ffta2Patch.canvasCheck()` in the `chrome://inspect` console mid-game: if the backing/CSS ratios come out ~2.8, the DPR cap didn't land in time (clean rebuild). |
+| FPS degrading over time (fine at first, worse after minutes) | Record a session with `dev.bat metrics` (see [Metrics tool](#metrics-tool-dev-only)), mark combat start with `metrics-mark` and hand `metric.log` to your AI: it tells apart thermal throttling, memory leaks, GPU texture leaks or per-frame work buildup. |
 | Zoom activates on its own with quick taps | Already disabled in `MainActivity` (`setSupportZoom(false)`) and in `patch.js` (`LOCK_ZOOM: true`). |
 | The "Choose ROM" button doesn't respond | `MainActivity` already implements `WebChromeClient.onShowFileChooser()`. If it fails, try `dev.bat clear` and restart. |
 | I don't have Android Studio | Build once on any machine, transfer `app-debug.apk` to the phone, and install it. Or use `dev.bat apk` to generate the APK. |
@@ -271,7 +347,7 @@ It doesn't touch the `userAgent` (it only pins it to Chrome desktop in WebSettin
 ffta2-android-wrapper/
 ├── README.md                   ← this file
 ├── dev.bat                     ← wrapper for dev.ps1 (double-click / console)
-├── dev.ps1                     ← CLI: build, install, run, logs, shot, shot-html…
+├── dev.ps1                     ← CLI: build, install, run, logs, shot, shot-html, metrics…
 ├── apk/
 │   └── ffta2-debug.apk         ← (generated by "dev.bat apk")
 ├── screenshot/                 ← PNG screenshots and HTML+CSS+JS dumps
