@@ -527,8 +527,8 @@ class GamepadOverlay(
             c.drawRoundRect(selRect, r - m, r - m, sel)
             c.drawRoundRect(outer, r, r, ring)
             val ty = h / 2f - (txt.descent() + txt.ascent()) / 2f
-            c.drawText("Cl\u00e1sico", half / 2f, ty, txt)
-            c.drawText("Moderno", half + half / 2f, ty, txt)
+            c.drawText("Classic", half / 2f, ty, txt)
+            c.drawText("Modern", half + half / 2f, ty, txt)
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
