@@ -188,6 +188,11 @@ function Cmd-Help {
     metrics          Graba FPS/jank/heap/canvas/PSS/CPU/temp a .\metric.log mientras
                      juegas. Ctrl+C para parar. Opcional: segundos de sondeo (2-30):
                        .\dev metrics 2
+                     v2 (atribucion): texturas/framebuffers WebGL vivos, MB subidos
+                     a la GPU, listeners por objetivo y CPU main/renderer real.
+                     Experimento de viewport (solo vive esta sesion; recarga la
+                     pagina al arrancar):
+                       .\dev metrics --vw 1280
                      metrics.js se inyecta por CDP solo durante el comando; requiere
                      build debug con el movil conectado y la app en pantalla.
     metrics-mark     Anota un evento con hora en metric.log (desde OTRA consola
@@ -778,16 +783,21 @@ function Cmd-Disconnect { Setup-Env; & adb disconnect }
 #  Graba en .\metric.log (JSON-lines) todo lo necesario para diagnosticar el
 #  "bajon de FPS que empeora con el tiempo" en combate:
 #
-#   - EN PAGINA (metrics.js, inyectado por CDP como shot-html, SOLO mientras
+#   - EN PAGINA (metrics.js v2, inyectado por CDP como shot-html, SOLO mientras
 #     corre este comando): FPS, peor segundo, jank (p95/max de separacion entre
 #     frames), ms de ejecucion de los callbacks rAF, long tasks, heap JS
 #     (performance.memory), GCs, nodos DOM, no+MB de canvas (backing-store),
 #     timers y listeners activos (leaks), memoria WebAssembly del emulador,
 #     createImageBitmap/AudioBufferSource/AudioContext/WebSocket acumulados,
-#     errores JS y perdida de contexto WebGL.
+#     errores JS y perdida de contexto WebGL. v2 anade ATRIBUCION: objetos
+#     WebGL vivos por tipo (texturas, framebuffers, buffers, ...), bytes
+#     subidos a la GPU (texImage2D/texSubImage2D/texStorage2D) y listeners
+#     desglosados por objetivo (window/document/canvas/...) y tipo de evento.
 #   - NATIVAS (adb, cada poll): PSS total y Graphics (GPU) via dumpsys
-#     meminfo, CPU de la app y del renderer, temperatura de bateria, estado
-#     termico, frecuencias actuales de CPU (throttling) y janky% de la UI.
+#     meminfo, CPU real de TODOS los procesos del paquete por delta de
+#     /proc/<pid>/stat (main vs renderer; dumpsys cpuinfo daba 0% casi
+#     siempre en el A16), temperatura de bateria, estado termico, frecuencias
+#     actuales de CPU (throttling) y janky% de la UI.
 #
 #  No modifica el APK, no toca patch.js, y en produccion no existe: el
 #  colector vive solo en la pagina mientras el comando esta corriendo.
@@ -795,17 +805,39 @@ function Cmd-Disconnect { Setup-Env; & adb disconnect }
 #  Uso:
 #    .\dev metrics              (sondeo cada 5s; Ctrl+C para terminar)
 #    .\dev metrics 2            (sondeo cada 2s, mas fino)
+#    .\dev metrics --vw 1280    (v2, EXPERIMENTO: fuerza ancho CSS 1280px y
+#                                recarga la pagina, para medir si la fuga GPU
+#                                baja con menos pixeles; solo vive esta sesion)
 #    .\dev metrics-mark texto   (anotar "inicio combate", etc., en otra consola)
 #    .\dev metrics-view         (resumen + hallazgos al terminar)
 # ==============================================================================
 function Cmd-Metrics {
     Setup-Env; Require-Device
 
-    # Segundos de sondeo (2..30, default 5)
+    # Segundos de sondeo (2..30, default 5) y flag v2 --vw <ancho>
+    # (experimento de viewport reducido: lo aplica por CDP y recarga la
+    # pagina UNA vez para que el juego arranque ya con ese ancho).
     $pollSec = 5
+    $vwWidth = 0
     if ($Rest -and $Rest.Count -gt 0) {
-        $n = 0
-        if ([int]::TryParse($Rest[0], [ref]$n) -and $n -ge 2 -and $n -le 30) { $pollSec = $n }
+        $filtered = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -lt $Rest.Count; $i++) {
+            $a = "$($Rest[$i])"
+            if ($a -eq "--vw" -and ($i + 1) -lt $Rest.Count) {
+                $w = 0
+                if ([int]::TryParse("$($Rest[$i + 1])", [ref]$w) -and $w -ge 320 -and $w -le 3840) {
+                    $vwWidth = $w
+                    $i++
+                    continue
+                }
+            }
+            $filtered.Add($a)
+        }
+        $Rest = @($filtered)
+        if ($Rest.Count -gt 0) {
+            $n = 0
+            if ([int]::TryParse($Rest[0], [ref]$n) -and $n -ge 2 -and $n -le 30) { $pollSec = $n }
+        }
     }
 
     if (-not (Test-Path $MetricsJs)) { Fail "No existe $MetricsJs" }
@@ -843,7 +875,7 @@ function Cmd-Metrics {
     Append-MetricLine (@{
         type = "session"; t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         device = $model; android = $rel; package = $Package; pid = [int]$procId
-        pollSec = $pollSec; clockOffsetMs = $clockOff; tool = "dev-metrics v1"
+        pollSec = $pollSec; clockOffsetMs = $clockOff; tool = "dev-metrics v2"
     } | ConvertTo-Json -Compress)
 
     # --- 2) mini cliente CDP (mismo canal que shot-html) ---
@@ -898,6 +930,7 @@ function Cmd-Metrics {
             $script:ws = $ws
             $script:cdpId = 0
             $null = Cdp-SendRecv "Runtime.enable" @{}
+            $script:vwApplied = $false   # v2: re-aplicar el override en cada reconexion
             return $true
         } catch { return $false }
     }
@@ -948,6 +981,45 @@ function Cmd-Metrics {
         return $r.result.result.value
     }
 
+    # v2: CPU de TODOS los procesos del paquete leyendo /proc/<pid>/stat.
+    # dumpsys cpuinfo devolvio 0% en casi toda la sesion del A16 (el formato
+    # de sus lineas varia por build de Android); el delta de utime+stime entre
+    # ciclos es exacto y estable. Devuelve @(pid->ticks, pid->nombre, n).
+    function Read-AppCpu {
+        $ticks = @{}
+        $names = @{}
+        $n = 0
+        try {
+            $psOut = & adb shell 'for p in $(ps -A -o PID,NAME 2>/dev/null | grep ffta2 | cut -f1 -d" "); do echo "P $p $(tr "\0" " " < /proc/$p/cmdline 2>/dev/null)"; cat /proc/$p/stat 2>/dev/null; done'
+            $curPid = $null
+            $curName = ""
+            foreach ($l in @($psOut)) {
+                $tl = "$l".Trim()
+                if (-not $tl) { continue }
+                if ($tl.StartsWith("P ")) {
+                    $parts = $tl -split "\s+", 3
+                    if ($parts.Count -ge 2) {
+                        $curPid = $parts[1]
+                        $curName = ""
+                        if ($parts.Count -ge 3) { $curName = "$($parts[2])".Trim() }
+                    }
+                    continue
+                }
+                if ($curPid -and $tl -match '^\d+ \(') {
+                    $f = $tl -split "\s+"
+                    if ($f.Count -ge 15) {
+                        # campos 14/15 (indices 13/14) = utime/stime en ticks (CLK_TCK=100)
+                        $ticks[$curPid] = [double]$f[13] + [double]$f[14]
+                        $names[$curPid] = $curName
+                        $n++
+                    }
+                    $curPid = $null
+                }
+            }
+        } catch {}
+        return @($ticks, $names, $n)
+    }
+
     function Inject-Metrics {
         try {
             $expr = "window.__FFTA2_METRICS_OPTS={startId:$($script:lastJsId)};(" + $metricsSrc + ")(window.__FFTA2_METRICS_OPTS)"
@@ -996,6 +1068,15 @@ function Cmd-Metrics {
     $totalJs = 0; $totalEv = 0; $totalNat = 0
     $lastSample = $null
     $lastNat = $null
+    $script:vwApplied = $false
+    $script:vwReloaded = $false
+    # v2: baseline de CPU por /proc para que el PRIMER ciclo ya tenga delta
+    $script:cpuPrev = $null
+    $script:cpuPrevAt = $null
+    try {
+        $bc = Read-AppCpu
+        if ($bc[2] -gt 0) { $script:cpuPrev = $bc[0]; $script:cpuPrevAt = [DateTime]::UtcNow }
+    } catch {}
     $sw = New-Object System.Diagnostics.Stopwatch
     $sw.Start()
 
@@ -1020,6 +1101,29 @@ function Cmd-Metrics {
                         $null = Cdp-Connect
                     }
                     if ($script:ws -and $script:ws.State -eq [System.Net.WebSockets.WebSocketState]::Open -and $script:pageUrl -match "ffta2\.dev") {
+                        # v2: override de viewport (--vw). Se aplica por conexion
+                        # (Chromium lo borra al desconectar el DevTools) y la
+                        # pagina se recarga UNA sola vez para que el juego mida
+                        # el nuevo ancho desde el arranque. Al salir (Ctrl+C) o
+                        # cerrar el socket, el override desaparece solo.
+                        if ($vwWidth -gt 0 -and -not $script:vwApplied) {
+                            try {
+                                $null = Cdp-SendRecv "Emulation.setDeviceMetricsOverride" @{
+                                    width = $vwWidth; height = 0; deviceScaleFactor = 0; mobile = $false }
+                                if (-not $script:vwReloaded) {
+                                    $null = Cdp-SendRecv "Page.reload" @{}
+                                    $script:vwReloaded = $true
+                                    Say "Viewport experimental: ancho CSS $vwWidth px + recarga de la pagina." "Yellow"
+                                    Say "Si el juego se ve mal, Ctrl+C y todo vuelve a la normalidad." "DarkGray"
+                                    Start-Sleep -Milliseconds 3000
+                                } else {
+                                    Say "Viewport experimental re-aplicado ($vwWidth px)." "DarkGray"
+                                }
+                            } catch {
+                                Say "No pude aplicar el override de viewport: $($_.Exception.Message)" "Yellow"
+                            }
+                            $script:vwApplied = $true
+                        }
                         $envVal = Inject-Metrics
                         if ($envVal) {
                             $injected = $true
@@ -1112,17 +1216,35 @@ function Cmd-Metrics {
                     $nat["nheap"] = [math]::Round($nheap / 1024, 1)
                 } catch {}
                 try {
-                    $cpu = (& adb shell dumpsys cpuinfo) -join "`n"
-                    $tot = 0.0; $top = ""
-                    foreach ($m in [regex]::Matches($cpu, "(?m)^\s*([\d.]+)%\s+\d+/(com\.ffta2\.wrapper\S*):")) {
-                        $v = [double]$m.Groups[1].Value
-                        $tot += $v
-                        if ($v -gt 0 -and $m.Groups[2].Value -ne $Package -and $top -eq "") {
-                            $top = "$($m.Groups[2].Value) $v%"
+                    # v2: CPU por delta de /proc (dumpsys cpuinfo dio 0% casi
+                    # toda la sesion del A16). % relativo a UN nucleo: la suma
+                    # de main+renderer puede superar 100 en un movil 8-core.
+                    $cc = Read-AppCpu
+                    $tNow = $cc[0]; $nNow = $cc[1]
+                    if ($cc[2] -gt 0) {
+                        if ($script:cpuPrev -and $script:cpuPrevAt) {
+                            $elapsed = ([DateTime]::UtcNow - $script:cpuPrevAt).TotalSeconds
+                            if ($elapsed -gt 0.5) {
+                                $cpuTot = 0.0; $cpuMain = 0.0; $cpuRend = 0.0
+                                foreach ($cp in $tNow.Keys) {
+                                    $pv = $script:cpuPrev[$cp]
+                                    if ($null -ne $pv) {
+                                        $pct = ([double]$tNow[$cp] - [double]$pv) / $elapsed
+                                        if ($pct -lt 0) { $pct = 0 }
+                                        $cpuTot += $pct
+                                        if ("$($nNow[$cp])" -match ':sandboxed|:privileged') { $cpuRend += $pct }
+                                        else { $cpuMain += $pct }
+                                    }
+                                }
+                                $nat["cpu"]  = [math]::Round($cpuTot, 1)
+                                $nat["cpuM"] = [math]::Round($cpuMain, 1)
+                                $nat["cpuR"] = [math]::Round($cpuRend, 1)
+                                $nat["cpuN"] = $cc[2]
+                            }
                         }
+                        $script:cpuPrev = $tNow
+                        $script:cpuPrevAt = [DateTime]::UtcNow
                     }
-                    $nat["cpu"] = [math]::Round($tot, 1)
-                    if ($top) { $nat["cpuTop"] = $top }
                 } catch {}
                 try {
                     $bat = (& adb shell dumpsys battery) -join "`n"
@@ -1165,6 +1287,7 @@ function Cmd-Metrics {
             $stat = "(esperando datos js...)"
             if ($lastSample) {
                 $stat = "fps $($lastSample.fps) (min $($lastSample.f1)) | rAF $($lastSample.rms)ms | heap $($lastSample.hu)MB | canvas $($lastSample.cvmb)MB"
+                if ($null -ne $lastSample.tl) { $stat += " | tex $($lastSample.tl) vivos | sube $($lastSample.txb)MB" }
             }
             $natTxt = ""
             if ($lastNat) {
@@ -1172,7 +1295,9 @@ function Cmd-Metrics {
                 if ($lastNat['temp']) { $natTxt += " | $($lastNat['temp'])C" }
                 if ($lastNat['fmax']) { $natTxt += " | $($lastNat['fmax'])kHz" }
             }
-            Say ("t+{0:00}:{1:00} | js:{2} ev:{3} nat:{4} | {5}{6}" -f $ts.Minutes, $ts.Seconds, $totalJs, $totalEv, $totalNat, $stat, $natTxt) "DarkGray"
+            $vwTxt = ""
+            if ($vwWidth -gt 0) { $vwTxt = " | vw $vwWidth" }
+            Say (("t+{0:00}:{1:00} | js:{2} ev:{3} nat:{4} | {5}{6}{7}" -f $ts.Minutes, $ts.Seconds, $totalJs, $totalEv, $totalNat, $stat, $natTxt, $vwTxt)) "DarkGray"
 
             # --- 6) dormir lo que falta del ciclo ---
             $spent  = $sw.ElapsedMilliseconds - $t0
@@ -1275,6 +1400,22 @@ function Show-MetricsSession($S, [int]$Num, [int]$Total) {
         foreach ($x in $Arr) { if ($null -ne $x.$Prop) { $v = $x.$Prop } }
         return $v
     }
+    # v2: pico de una propiedad y en que segundo ocurrio (una fuga liberada al
+    # terminar el combate no se ve en first->last, pero si en el pico).
+    # Devuelve @(pico, segundos) o $null.
+    function PeakProp($Arr, [string]$Prop) {
+        $pk = $null; $pkSec = 0
+        foreach ($x in $Arr) {
+            if ($null -eq $x.$Prop) { continue }
+            $v = [double]$x.$Prop
+            if ($null -eq $pk -or $v -gt $pk) {
+                $pk = $v
+                try { $pkSec = [int](([double]$x.t - $t0) / 1000) } catch { $pkSec = 0 }
+            }
+        }
+        if ($null -eq $pk) { return $null }
+        return @($pk, $pkSec)
+    }
     function Out-Finding($msg, $hot) {
         if ($hot) { Say ("  [!] " + $msg) "Yellow" }
         else      { Say ("  [ ] " + $msg) "DarkGray" }
@@ -1316,7 +1457,7 @@ function Show-MetricsSession($S, [int]$Num, [int]$Total) {
 
     # --- linea de tiempo agregada (~30s por fila) ---
     Say ""
-    Say ("{0,-7} {1,10} {2,4} {3,7} {4,8} {5,7} {6,6} {7,6} {8,9}" -f "t+", "fps(min)", "lt", "heapMB", "pssMB", "gfxMB", "cpu%", "tempC", "MHz-max")
+    Say ("{0,-7} {1,10} {2,4} {3,7} {4,8} {5,7} {6,6} {7,6} {8,9} {9,6} {10,6}" -f "t+", "fps(min)", "lt", "heapMB", "pssMB", "gfxMB", "cpu%", "tempC", "MHz-max", "texL", "upMB")
     $bucketMs = 30000
     $maxBucket = [int](([double]($js[$js.Count - 1].t) - $t0) / $bucketMs) + 1
     for ($bi = 0; $bi -le $maxBucket; $bi++) {
@@ -1330,7 +1471,7 @@ function Show-MetricsSession($S, [int]$Num, [int]$Total) {
         $ltSum  = 0
         foreach ($x in $bj) { if ($null -ne $x.lt) { $ltSum += [int]$x.lt } }
         $huLast = LastProp $bj "hu"
-        $pssV = ""; $gfxV = ""; $cpuV = ""; $tmpV = ""; $fxV = ""
+        $pssV = ""; $gfxV = ""; $cpuV = ""; $tmpV = ""; $fxV = ""; $texV = ""; $upV = ""
         if ($bn.Count -gt 0) {
             $pssV = [math]::Round((AvgProp $bn "pss"), 0)
             $gfxV = [math]::Round((AvgProp $bn "gfx"), 0)
@@ -1339,10 +1480,16 @@ function Show-MetricsSession($S, [int]$Num, [int]$Total) {
             $fxA  = AvgProp $bn "fmax"
             if ($fxA) { $fxV = [math]::Round($fxA / 1000, 0) }
         }
+        # v2: texturas vivas y MB subidos a la GPU (sesiones v1 no los tienen)
+        $texA = AvgProp $bj "tl"
+        if ($null -ne $texA) {
+            $texV = [math]::Round($texA, 0)
+            $upV  = [math]::Round((AvgProp $bj "txb"), 1)
+        }
         $sec = [int]($bStart / 1000)
-        Say ("{0,-7} {1,10} {2,4} {3,7} {4,8} {5,7} {6,6} {7,6} {8,9}" -f `
+        Say ("{0,-7} {1,10} {2,4} {3,7} {4,8} {5,7} {6,6} {7,6} {8,9} {9,6} {10,6}" -f `
             ("{0:00}:{1:00}" -f ([math]::Floor($sec / 60)), ($sec % 60)), `
-            ("$fpsAvg ($fpsMin)"), $ltSum, $huLast, $pssV, $gfxV, $cpuV, $tmpV, $fxV) "White"
+            ("$fpsAvg ($fpsMin)"), $ltSum, $huLast, $pssV, $gfxV, $cpuV, $tmpV, $fxV, $texV, $upV) "White"
     }
 
     # --- hallazgos ---
@@ -1395,8 +1542,53 @@ function Show-MetricsSession($S, [int]$Num, [int]$Total) {
 
     $lnA = FirstProp $js "ln"; $lnB = LastProp $js "ln"
     if ($null -ne $lnA) {
-        Out-Finding ("Listeners netos: $lnA -> $lnB") (($lnB - $lnA) -gt 100)
+        $pkL = PeakProp $js "ln"
+        $lnPeak = 0
+        if ($pkL) { $lnPeak = $pkL[0] }
+        Out-Finding ("Listeners netos: $lnA -> $lnB (pico $lnPeak)") ((($lnB - $lnA) -gt 100) -or (($lnPeak - $lnA) -gt 500))
     }
+
+    # ---- v2: atribucion WebGL y listeners ----
+    $texSlope = 0; $fbSlope = 0; $texGrow = 0; $fbGrow = 0
+    $texLA = FirstProp $js "tl"; $texLB = LastProp $js "tl"
+    if ($null -ne $texLA) {
+        $pkT = PeakProp $js "tl"
+        if ($durMin -gt 0) { $texSlope = [math]::Round(($texLB - $texLA) / $durMin, 1) }
+        $pkTxt = ""
+        if ($pkT) {
+            $texGrow = [double]$pkT[0] - [double]$texLA
+            $pkRate = 0
+            if ($pkT[1] -gt 10) { $pkRate = [math]::Round($texGrow / ($pkT[1] / 60), 1) }
+            $pkTxt = (" (pico {0} en t+{1:00}:{2:00}, +{3}/min hasta el pico)" -f $pkT[0], [math]::Floor($pkT[1] / 60), ($pkT[1] % 60), $pkRate)
+        }
+        Out-Finding ("Texturas WebGL vivas: $texLA -> $texLB$pkTxt") (($texGrow -ge 50) -or ($texSlope -ge 2))
+    }
+    $fbLA = FirstProp $js "fl"; $fbLB = LastProp $js "fl"
+    if ($null -ne $fbLA) {
+        $pkF = PeakProp $js "fl"
+        if ($durMin -gt 0) { $fbSlope = [math]::Round(($fbLB - $fbLA) / $durMin, 1) }
+        $pkFTxt = ""
+        if ($pkF) {
+            $fbGrow = [double]$pkF[0] - [double]$fbLA
+            $pkFRate = 0
+            if ($pkF[1] -gt 10) { $pkFRate = [math]::Round($fbGrow / ($pkF[1] / 60), 1) }
+            $pkFTxt = (" (pico {0} en t+{1:00}:{2:00})" -f $pkF[0], [math]::Floor($pkF[1] / 60), ($pkF[1] % 60))
+        }
+        Out-Finding ("Framebuffers WebGL vivos: $fbLA -> $fbLB$pkFTxt") (($fbGrow -ge 10) -or ($fbSlope -ge 1))
+    }
+    $upTotal = 0.0
+    foreach ($x in $js) {
+        if ($null -ne $x.txb) { $upTotal += [double]$x.txb }
+        if ($null -ne $x.tsxb) { $upTotal += [double]$x.tsxb }
+    }
+    if ($upTotal -gt 0 -and $durMin -gt 0) {
+        $upRate = [math]::Round($upTotal / $durMin, 0)
+        Out-Finding ("Subidas a GPU (texImage+texSub): $upTotal MB en total ($upRate MB/min)") ($upRate -ge 120)
+    }
+    $ltgLast = LastProp $js "ltg"
+    if ($ltgLast) { Out-Finding ("Listeners por objetivo (ultima ventana): $ltgLast") $false }
+    $lteLast = LastProp $js "lte"
+    if ($lteLast) { Out-Finding ("Tipos en window/document (ultima ventana): $lteLast") $false }
 
     $wmbA = FirstProp $js "wmb"; $wmbB = LastProp $js "wmb"
     if ($null -ne $wmbA -and $wmbA -ge 0) {
@@ -1424,6 +1616,8 @@ function Show-MetricsSession($S, [int]$Num, [int]$Total) {
 
         $cpuA = [math]::Round((AvgProp $firstNat "cpu"), 1); $cpuB = [math]::Round((AvgProp $lastNat "cpu"), 1)
         if ($cpuA -ne $null) { Out-Finding ("CPU (app+renderer): $cpuA% -> $cpuB%") (($cpuB - $cpuA) -ge 10) }
+        $cmB = LastProp $nat "cpuM"; $crB = LastProp $nat "cpuR"
+        if ($null -ne $cmB) { Out-Finding ("CPU ultima muestra: main $cmB% + renderer $crB% (de un nucleo)") $false }
 
         $tempA = FirstProp $nat "temp"; $tempB = LastProp $nat "temp"
         if ($null -ne $tempA) { Out-Finding ("Temperatura bateria: $tempA -> $tempB C") (($tempB - $tempA) -ge 6) }
@@ -1450,6 +1644,12 @@ function Show-MetricsSession($S, [int]$Num, [int]$Total) {
         }
         if (($rmsGrow -ge 150) -or (($cpuA -ne $null) -and (($cpuB - $cpuA) -ge 10))) {
             Say "  - El trabajo por frame crece => el juego/emulador acumula trabajo por frame."
+        }
+        if (($texGrow -ge 50) -or ($fbGrow -ge 10)) {
+            Say "  - Objetos GL vivos creciendo => el juego crea texturas/framebuffers sin liberarlos."
+        }
+        if (($texGrow -lt 10) -and ($fbGrow -lt 5) -and ($gfxSlope -ge 2)) {
+            Say "  - gfx crece SIN objetos GL vivos creciendo => acumulacion interna del renderer (cache de raster/texturas), no del juego."
         }
     }
     Say ""

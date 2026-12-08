@@ -178,6 +178,8 @@ Para diagnosticar problemas de rendimiento (p.ej. **"el combate empieza fluido y
 
 1. Conecta el móvil por USB (o Wi-Fi con `dev.bat connect`), abre el juego y entra a tu partida.
 2. En el PC: `dev.bat metrics` (o `dev.bat metrics 2` para sondeo cada 2 s). Verás una línea de estado por ciclo.
+   - **v2 — experimento de viewport**: `dev.bat metrics --vw 1280` fuerza un ancho CSS de 1280 px (la página se recarga sola al arrancar la sesión) para medir si la fuga de memoria GPU baja con menos píxeles. Solo vive mientras corre el comando: Ctrl+C y todo vuelve a la normalidad.
+   - **v2, experimento de viewport**: `dev.bat metrics --vw 1280` fuerza un ancho CSS de 1280 px (la página se recarga sola al arrancar la sesión). Útil para medir si la fuga de memoria GPU baja con menos píxeles. Solo vive mientras corre el comando: al hacer Ctrl+C todo vuelve a la normalidad.
 3. **Juega y reproduce el problema.** Opcional: `adb shell svc power stayon usb` para que la pantalla no se apague.
 4. Marca momentos clave desde **otra** consola: `dev.bat metrics-mark inicio combate`, `dev.bat metrics-mark empeoro`, etc.
 5. Al terminar: **Ctrl+C**. Todo queda en `metric.log` (raíz del proyecto, JSON-lines, se acumula entre sesiones).
@@ -202,6 +204,11 @@ Para diagnosticar problemas de rendimiento (p.ej. **"el combate empieza fluido y
 | `cvn` / `cvmb` / `cvr` | Nº de canvas, MB de backing-store (ancho·alto·4) y si alguno **cambió de tamaño** |
 | `ts` / `ti` | setTimeout/setInterval activos (crecimiento = leak de timers) |
 | `la` / `lr` / `ln` | add/removeEventListener de la ventana + neto (crecimiento = leak de listeners) |
+| `law` / `ltg` / `lte` | *(v2)* listeners añadidos en la ventana, **top-3 por objetivo** (`"canvas:210,document:12"`) y **por tipo** en window/document (`"pointermove:180"`) |
+| `tc`/`td`/`tl` · `fc`/`fd`/`fl` · `rc`/`rd`/`rl` · `bc`/`bd`/`bl` · `pc`/`pd`/`pl` · `sc`/`sd`/`sl` · `vc`/`vd`/`vl` | *(v2)* objetos WebGL acumulados **creados/borrados/vivos** (texturas, framebuffers, renderbuffers, buffers, programs, shaders, vertex arrays). `tl`/`fl` creciendo en combate = objetos GL sin liberar |
+| `tx` / `txb` | *(v2)* llamadas `texImage2D` de la ventana y **MB estimados subidos a la GPU** |
+| `tsx` / `tsxb` / `tst` | *(v2)* idem `texSubImage2D` y llamadas `texStorage2D` |
+| `g2` / `osc` | *(v2)* contextos 2D y `OffscreenCanvas` acumulados |
 | `wmb` / `wg` | Memoria WebAssembly seguida en MB (¡el núcleo del emulador NDS!) y KB crecidos |
 | `ib` / `ab` / `ac` / `gl` | Acumulados: `createImageBitmap`, `AudioBufferSourceNode.start`, `AudioContext`, contextos WebGL creados |
 | `wsn` / `wso` | WebSockets totales / abiertos |
@@ -214,7 +221,7 @@ Para diagnosticar problemas de rendimiento (p.ej. **"el combate empieza fluido y
 | Campo | Significado |
 |-------|-------------|
 | `pss` / `gfx` / `jav` / `nheap` | PSS total, memoria **Graphics (GPU)**, Java Heap y Native Heap en MB (`dumpsys meminfo`) |
-| `cpu` / `cpuTop` | CPU % de la app + procesos hijos; el hijo más activo (`dumpsys cpuinfo`) |
+| `cpu` / `cpuM` / `cpuR` / `cpuN` | *(v2)* CPU % real de **todos** los procesos del paquete por delta de `/proc/<pid>/stat` (`dumpsys cpuinfo` daba 0 % casi siempre en el A16), desglosada en proceso **main** vs **renderer** (sandboxed/privileged) y nº de procesos. El % es relativo a UN núcleo: superar 100 en un 8-core es normal |
 | `temp` | Temperatura de batería en °C (`dumpsys battery`) |
 | `thm` | Estado térmico si el dispositivo lo reporta (none/light/moderate/…) |
 | `fmin` / `fmax` | Frecuencias actuales de los cores en kHz — **si `fmax` cae con `temp` subiendo, hay throttling térmico** |
@@ -229,7 +236,11 @@ Para diagnosticar problemas de rendimiento (p.ej. **"el combate empieza fluido y
 | FPS bajan + `fmax` cae + `temp` sube | **Throttling térmico** (el chip se protege) |
 | FPS bajan + `hu`/`pss`/`dom`/`ts` crecen sin parar | **Leak** (JS, DOM, timers o listeners) |
 | FPS bajan + `rms`/`lt` crecen con memoria estable | El juego/emulador **acumula trabajo por frame** |
-| `gfx` crece sin parar | **Fuga de texturas GPU** (canvas/WebGL sin liberar) |
+| `gfx` crece sin parar | **Fuga de memoria GPU** (canvas/WebGL sin liberar) |
+| `gfx` crece **y** `tl`/`fl` crecen | La fuga GPU son **objetos GL del juego** sin liberar (texturas/framebuffers) |
+| `gfx` crece pero `tl`/`fl` estables | Acumulación **interna del renderer** (caché de raster/texturas de Chromium), no del juego — probar `--vw` para reducir píxeles |
+| `txb` enorme por ventana con vivos estables | **Churn de texturas**: el juego re-sube texturas constantemente |
+| `cpuM`/`cpuR` crecen con el tiempo | El coste de CPU sube (main = wrapper, renderer = juego) |
 | `wg` > 0 repetido / `wmb` crece | El emulador crece su **memoria WASM** (estado del juego) |
 | `webglcontextlost` en `ev` | La GPU mató el contexto (memoria GPU agotada) |
 
@@ -305,7 +316,7 @@ No toca `userAgent` (solo lo fija a Chrome desktop en WebSettings), no toca el s
 
 | Comando         | Descripción                                                  |
 |-----------------|--------------------------------------------------------------|
-| `metrics`       | Graba FPS/jank/heap/canvas/PSS/CPU/temperatura a `metric.log` mientras juegas. Ctrl+C para parar. Opcional: segundos de sondeo (2–30): `dev.bat metrics 2` |
+| `metrics`       | Graba FPS/jank/heap/canvas/PSS/CPU/temperatura a `metric.log` mientras juegas. Ctrl+C para parar. Opcional: segundos de sondeo (2–30): `dev.bat metrics 2`. **v2**: texturas/framebuffers GL vivos, MB subidos a GPU, listeners por objetivo y CPU main/renderer. Experimento de viewport: `dev.bat metrics --vw 1280` (recarga la página; solo vive esta sesión) |
 | `metrics-mark`  | Anota un evento con hora en `metric.log`, desde **otra** consola mientras corre `metrics`: `dev.bat metrics-mark inicio combate` |
 | `metrics-view`  | Resumen + hallazgos automáticos de la última sesión (todas: `dev.bat metrics-view all`) |
 

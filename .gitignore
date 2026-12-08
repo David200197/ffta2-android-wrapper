@@ -5,5 +5,4 @@ mkctx/
 screenshot/
 web-sandbox/.profile/
 local
-metric.log
-android-app/app/src/main/assets/patch.min.js
+*.log

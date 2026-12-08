@@ -35,6 +35,17 @@
 //   - FRAME_CAP (nuevo, experimental, OFF): tope de requestAnimationFrame
 //     para dar "30 estables" en vez de 60 con bajones a 15. Ver comentarios.
 //
+// -----------------------------------------------------------------------------
+// v4.3.0 — RENDER_SCALE: reduce SOLO el backing-store (canvas.width/height) de
+//   los canvas anchos (>= RENDER_MIN_W), sin tocar el layout ni el viewport.
+//   1920x886 -> 1280x591 con 2/3 (44% de los pixeles). Misma proporcion en ambos
+//   ejes (no deforma). Guard anti-cascada (si el juego re-escribe el valor que
+//   leyo, 1280 no se vuelve 853). Cubre setters width/height, setAttribute y
+//   canvas nacidos por markup (barrido). Si el canvas encoge en pantalla por no
+//   tener tamano CSS explicito, se le fija style width/height = tamano logico.
+//   RENDER_SCALE = 1 -> apagado. (Reemplaza el enfoque de reducir el viewport a
+//   1280, que descolocaba el layout fijo de 1920 del juego.)
+//
 // Los logs se ven en:
 //   - chrome://inspect  (con el movil por USB, WebView debugging activo)
 //   - adb logcat -s chromium:I   (o "dev.bat logs-all chromium")
@@ -42,7 +53,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.2.1';
+  const VERSION = '4.3.1';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -123,6 +134,16 @@
     // Probar con cuidado y volver a 0 si el juego va "a camara lenta".
     // 0 = sin limite.
     FRAME_CAP: 0,
+    // FIX de memoria/GPU (v4.3): factor del backing-store de los canvas anchos.
+    // 2/3 => 1920x886 pasa a 1280x591. No cambia el layout (solo canvas.width/
+    // height). 1 = apagado. Si ves el juego borroso, prueba 0.75; si el HUD
+    // sale recortado/desplazado, ponlo en 1 (el juego usa su propio viewport GL).
+    // DESACTIVADO (4.3.1): con 2/3 el mapa se agranda mucho y el juego es injugable.
+    // El juego usa canvas.width/height para su propia escala/camara.
+    RENDER_SCALE: 1,
+    // Solo se escalan canvas cuyo ancho logico sea >= este valor (los pequenos
+    // -minimapa, iconos- se dejan intactos).
+    RENDER_MIN_W: 1000,
   };
 
   // ===== 0) devicePixelRatio con tope (FIX de FPS) ==========================
@@ -158,6 +179,122 @@
       });
     };
     log('requestAnimationFrame: limitado a ~' + CONFIG.FRAME_CAP + ' fps (experimental)');
+  }
+
+
+  // ===== 0c) RENDER_SCALE: backing-store reducido (v4.3) ====================
+  // Se instala ANTES del bundle. Intercepta width/height de HTMLCanvasElement.
+  // Estado por canvas: lw/lh = valor "logico" que pidio el juego; los reales
+  // (nativos) son round(l * RENDER_SCALE) si el canvas es ancho.
+  const RS = { on: false, scaled: 0, skipped: 0, cssFixed: 0, sweeps: 0 };
+  if (CONFIG.RENDER_SCALE > 0 && CONFIG.RENDER_SCALE < 1 && window.HTMLCanvasElement) {
+    try {
+      const S = CONFIG.RENDER_SCALE;
+      const proto = HTMLCanvasElement.prototype;
+      const dW = Object.getOwnPropertyDescriptor(proto, 'width');
+      const dH = Object.getOwnPropertyDescriptor(proto, 'height');
+      const st = new WeakMap();
+      const origRAF0 = window.requestAnimationFrame.bind(window);
+      const toInt = (v) => { v = Number(v); return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0; };
+
+      const stateOf = (c) => {
+        let s = st.get(c);
+        if (!s) { s = { lw: null, lh: null, rw: -1, rh: -1, wide: false, chk: false }; st.set(c, s); }
+        return s;
+      };
+
+      // Tras fijar tamanos: si el canvas no tiene tamano CSS propio, al
+      // reducir el backing-store se encogeria en pantalla. Se comprueba una vez.
+      function checkCss(c, s) {
+        if (s.chk) return;
+        s.chk = true;
+        origRAF0(() => {
+          try {
+            if (!c.isConnected || !s.wide) return;
+            const r = c.getBoundingClientRect();
+            const w = c.style.width, h = c.style.height;
+            if (!w && r.width && Math.abs(r.width - s.rw) < 2 && r.width < s.lw * 0.9) {
+              c.style.width = s.lw + 'px';
+              c.style.height = s.lh + 'px';
+              RS.cssFixed++;
+              log('RENDER_SCALE: canvas sin tamano CSS -> style fijado a ' + s.lw + 'x' + s.lh);
+            }
+          } catch (e) { /* ignorar */ }
+        });
+      }
+
+      // Aplica los tamanos reales a partir de los logicos del juego.
+      function apply(c, s) {
+        const wide = s.lw !== null && s.lw >= CONFIG.RENDER_MIN_W;
+        const rw = s.lw === null ? null : (wide ? Math.max(1, Math.round(s.lw * S)) : s.lw);
+        const rh = s.lh === null ? null : (wide ? Math.max(1, Math.round(s.lh * S)) : s.lh);
+        if (wide && !s.wide) { RS.scaled++; log('RENDER_SCALE: canvas ' + s.lw + 'x' + s.lh + ' -> ' + rw + 'x' + rh); }
+        s.wide = wide;
+        if (rw !== null && rw !== s.rw) { s.rw = rw; dW.set.call(c, rw); }
+        if (rh !== null && rh !== s.rh) { s.rh = rh; dH.set.call(c, rh); }
+        if (wide) checkCss(c, s);
+      }
+
+      // Guard anti-cascada: si el valor entrante es el real que ya pusimos
+      // (el juego lo leyo y lo reescribe), se acepta tal cual como "logico
+      // ya escalado" y NO se vuelve a multiplicar.
+      function setW(c, v) {
+        const s = stateOf(c); v = toInt(v);
+        if (s.wide && v === s.rw) { dW.set.call(c, v); return; }
+        s.lw = v; apply(c, s);
+        if (!s.wide) { s.rw = v; dW.set.call(c, v); }
+      }
+      function setH(c, v) {
+        const s = stateOf(c); v = toInt(v);
+        if (s.wide && v === s.rh) { dH.set.call(c, v); return; }
+        s.lh = v; apply(c, s);
+        if (!s.wide) { s.rh = v; dH.set.call(c, v); }
+      }
+
+      Object.defineProperty(proto, 'width', {
+        get() { return dW.get.call(this); },
+        set(v) { setW(this, v); },
+        configurable: true, enumerable: true,
+      });
+      Object.defineProperty(proto, 'height', {
+        get() { return dH.get.call(this); },
+        set(v) { setH(this, v); },
+        configurable: true, enumerable: true,
+      });
+
+      // setAttribute('width'|'height') sobre canvas
+      const origSetAttr = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function (name, value) {
+        if (this instanceof HTMLCanvasElement && typeof name === 'string') {
+          const n = name.toLowerCase();
+          if (n === 'width') { setW(this, parseInt(value, 10)); return; }
+          if (n === 'height') { setH(this, parseInt(value, 10)); return; }
+        }
+        return origSetAttr.call(this, name, value);
+      };
+
+      // Barrido: canvas nacidos por markup (width/height en el HTML)
+      function sweep() {
+        RS.sweeps++;
+        const cs = document.querySelectorAll('canvas');
+        for (let i = 0; i < cs.length; i++) {
+          const c = cs[i];
+          if (st.has(c)) continue;
+          const w = dW.get.call(c), h = dH.get.call(c);
+          if (w >= CONFIG.RENDER_MIN_W) { const s = stateOf(c); s.lw = w; s.lh = h; apply(c, s); }
+          else RS.skipped++;
+        }
+      }
+      document.addEventListener('DOMContentLoaded', sweep);
+      window.addEventListener('load', sweep);
+      [500, 2000, 6000].forEach((ms) => setTimeout(sweep, ms));
+
+      RS.on = true;
+      window.__ffta2Patch.renderScale = RS;
+      log('RENDER_SCALE: backing-store de canvas >= ' + CONFIG.RENDER_MIN_W + 'px a x' + S.toFixed(3));
+    } catch (e) {
+      warn('ERROR instalando RENDER_SCALE:', e);
+    }
   }
 
   // ===== 1) Parche de matchMedia (puerta + UX escritorio) ===================
@@ -517,5 +654,6 @@
       ', css=' + (cssActive ? 'desktop' : 'nativo') + ', pointer=fine, zoom=' + (CONFIG.LOCK_ZOOM ? 'bloqueado' : 'libre') +
       ', dpr<=' + (CONFIG.MAX_DPR || 'real') +
       ', blends=' + (CONFIG.STRIP_BLENDS ? 'neutralizados' : 'originales') +
-      (CONFIG.FRAME_CAP ? (', frameCap=' + CONFIG.FRAME_CAP + 'fps') : ''));
+      (CONFIG.FRAME_CAP ? (', frameCap=' + CONFIG.FRAME_CAP + 'fps') : '') +
+      ', renderScale=' + (RS.on ? CONFIG.RENDER_SCALE.toFixed(3) : 'off'));
 })();

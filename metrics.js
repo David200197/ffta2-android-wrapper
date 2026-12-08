@@ -1,5 +1,18 @@
 // metrics.js - recolector de metricas EN PAGINA para ffta2-android-wrapper (SOLO DEV)
 // ============================================================================
+// v2 (atribucion): ademas de lo de v1, identifica QUE se esta acumulando:
+//   - Objetos WebGL vivos (texturas, framebuffers, ...) contando
+//     create*/delete* parcheando el PROTOTIPO (pilla contextos creados ANTES
+//     de la inyeccion, mismo truco que con WebAssembly.Memory.grow).
+//   - Bytes subidos a la GPU por texImage2D / texSubImage2D / texStorage2D
+//     (estimados: w*h*4 o el byteLength del fuente).
+//   - Listeners atribuidos POR OBJETIVO (window/document/canvas/...) y, para
+//     window/document, POR TIPO DE EVENTO (window-local: se resetea cada muestra).
+// Diagnostico v1 confirmado: la memoria GPU (gfx) crece ~230 MB/min en combate
+// y se libera al terminar; hu/wasm/dom estables. v2 responde: ¿texturas vivas
+// creciendo (fuga del juego) o subidas gigantes (churn) o nada de eso (cache
+// interna del renderer)?
+//
 // Este archivo NO se empaqueta en el APK y NO modifica patch.js ni el juego.
 // Lo inyecta "dev.bat metrics" via Chrome DevTools Protocol (el mismo canal que
 // usa shot-html) en la pagina ya cargada. Al cerrar la sesion (Ctrl+C) o al
@@ -18,6 +31,19 @@
 //   cvr            1 si algun canvas cambio de tamano en este window
 //   ts / ti        setTimeout / setInterval "activos" (aprox; crecimiento = leak)
 //   la / lr / ln   addEventListener / removeEventListener del window + neto
+//   law / ltg /lte (v2) adds del window; top-3 POR OBJETIVO ("canvas:210,...")
+//                  y POR TIPO en window/document ("pointermove:180,...")
+//   tc/td/tl  fc/fd/fl  rc/rd/rl  bc/bd/bl  pc/pd/pl  sc/sd/sl  vc/vd/vl
+//                  (v2) WebGL acumulado create/delete + VIVOS para texturas,
+//                  framebuffers, renderbuffers, buffers, programs, shaders y
+//                  vertex arrays. tl creciendo = fuga de texturas del juego.
+//   tx / txb       (v2) llamadas texImage2D del window y MB estimados subidos
+//   tsx / tsxb     (v2) idem texSubImage2D
+//   tst            (v2) llamadas texStorage2D/3D
+//   ct / ctb       (v2.1) llamadas copyTexImage2D + copyTexSubImage2D y MB copiados
+//                  (unico camino de llenar una textura sin texImage2D). Si ctb ~ fuga => entra por aqui
+//   t3 / t3b       (v2.1) llamadas texImage3D/texSubImage3D y MB estimados
+//   g2 / osc       (v2) getContext('2d') y OffscreenCanvas acumulados
 //   wmb / wg       memoria WebAssembly seguida en MB / KB crecidos en el window
 //   ib / ab / ac   acumulados: createImageBitmap / AudioBufferSourceNode.start /
 //                  AudioContext creados desde la inyeccion
@@ -50,10 +76,10 @@
 
   // Ya hay un colector vivo en esta pagina: no duplicar.
   if (window.__ffta2Metrics && window.__ffta2Metrics.running) {
-    return { alreadyRunning: true, v: '1.0.0' };
+    return { alreadyRunning: true, v: '2.1.0' };
   }
 
-  var VERSION = '1.0.0';
+  var VERSION = '2.1.0';
   var id = (typeof opts.startId === 'number' && opts.startId > 0) ? opts.startId : 0;
   var buffer = [];
 
@@ -82,6 +108,16 @@
     ltN: 0, ltMs: 0, ltMax: 0,
     // timers / listeners (contadores aproximados)
     tSet: 0, tIv: 0, lsnAdd: 0, lsnRem: 0,
+    // v2: atribucion de listeners (window-local, se resetea cada muestra)
+    lsnTgt: {}, lsnTyp: {},
+    // v2: objetos WebGL acumulados [creados, borrados] por tipo
+    glc: { t: [0, 0], f: [0, 0], r: [0, 0], b: [0, 0], p: [0, 0], s: [0, 0], v: [0, 0] },
+    // v2: subidas de texturas del window (llamadas y bytes estimados)
+    txN: 0, txB: 0, tsxN: 0, tsxB: 0, tstN: 0,
+    // v2.1: copyTex* y texImage3D
+    ctN: 0, ctB: 0, t3N: 0, t3B: 0,
+    // v2: contextos 2d y OffscreenCanvas acumulados
+    g2: 0, osc: 0,
     // wasm
     wasmList: [], wasmGrowWin: 0,
     // acumulados
@@ -159,13 +195,42 @@
     : function (fn, ms) { return window.setTimeout(fn, ms); };
 
   // ---------------------------------------------------- listeners ----------
+  // v2: ademas del contador global (v1), atribuye POR OBJETIVO y, cuando el
+  // objetivo es window/document, POR TIPO DE EVENTO. Solo window-local: lo
+  // que se agrego EN ESTE window de muestreo (reset en cada muestra). Con esto
+  // se distingue "945 adds/min de churn inofensivo" de "fuga real".
   try {
     var proto = window.EventTarget && window.EventTarget.prototype;
     if (proto && !Object.prototype.hasOwnProperty.call(proto, '__ffta2MetricsPatched')) {
       Object.defineProperty(proto, '__ffta2MetricsPatched', { value: 1, enumerable: false });
       var oAEL = proto.addEventListener;
       var oREL = proto.removeEventListener;
-      proto.addEventListener = function () { st.lsnAdd++; return oAEL.apply(this, arguments); };
+      proto.addEventListener = function () {
+        st.lsnAdd++;
+        try {
+          var tgt = (this === window) ? 'window' : ((this === document) ? 'document' : '');
+          if (!tgt) {
+            tgt = (this && this.nodeName) ? String(this.nodeName).toLowerCase()
+                 : ((this && this.constructor && this.constructor.name) ? String(this.constructor.name) : 'other');
+          }
+          if (st.lsnTgt[tgt] === undefined) {
+            var nk = 0;
+            for (var kk in st.lsnTgt) { nk++; }
+            if (nk >= 48) tgt = 'other'; // tope de claves: el resto al saco comun
+          }
+          st.lsnTgt[tgt] = (st.lsnTgt[tgt] || 0) + 1;
+          if (tgt === 'window' || tgt === 'document') {
+            var et = String(arguments[0] || '?');
+            if (st.lsnTyp[et] === undefined) {
+              var nt = 0;
+              for (var kt in st.lsnTyp) { nt++; }
+              if (nt >= 32) et = 'other';
+            }
+            st.lsnTyp[et] = (st.lsnTyp[et] || 0) + 1;
+          }
+        } catch (eL) { /* noop */ }
+        return oAEL.apply(this, arguments);
+      };
       proto.removeEventListener = function () { st.lsnRem++; return oREL.apply(this, arguments); };
     }
   } catch (e) { /* noop */ }
@@ -277,10 +342,144 @@
       var oGC = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function (type) {
         if (type && /webgl/i.test(String(type))) st.glN++;
+        else if (type === '2d') st.g2++; // v2: contextos 2d (cvn solo cuenta canvas)
         return oGC.apply(this, arguments);
       };
       Object.defineProperty(HTMLCanvasElement.prototype, '__ffta2MetricsPatched', { value: 1, enumerable: false });
     }
+  } catch (e) { /* noop */ }
+
+  // ---------------------------------------------------- OffscreenCanvas ----
+  try {
+    var OC = window.OffscreenCanvas;
+    if (OC && !OC.__ffta2MetricsPatched) {
+      var oOC = OC;
+      var WrappedOC = function (w, h) {
+        var c = new oOC(w, h);
+        st.osc++;
+        return c;
+      };
+      try { WrappedOC.prototype = oOC.prototype; } catch (e17) { /* noop */ }
+      try { Object.defineProperty(WrappedOC, '__ffta2MetricsPatched', { value: 1, enumerable: false }); } catch (e18) { /* noop */ }
+      window.OffscreenCanvas = WrappedOC;
+    }
+  } catch (e) { /* noop */ }
+
+  // ------------------------------------------- WebGL: objetos y texturas --
+  // v2: cuenta create*/delete* de objetos GL parcheando el PROTOTIPO (vale
+  // para contextos creados ANTES de la inyeccion, como con WebAssembly).
+  // "vivos" = creados - borrados. Si la memoria GPU (gfx del dumpsys) crece
+  // pero NINGUN vivo crece => la acumulacion es interna del renderer
+  // (raster/cache), no objetos GL del juego.
+  // Las dos sobrecargas reales:
+  //   texImage2D(target, level, iformat, w, h, border, ...)      -> w*h*4
+  //   texImage2D(target, level, iformat, format, type, fuente)  -> bytes del fuente
+  //   texSubImage2D(target, level, x, y, w, h, format, type, px) -> w*h*4
+  //   texSubImage2D(target, level, x, y, format, type, fuente)   -> bytes del fuente
+  function srcBytes(s) {
+    if (!s) { return 0; }
+    try {
+      if (s.byteLength) { return s.byteLength; }                      // ArrayBufferView
+      if (s.data && s.data.byteLength) { return s.data.byteLength; }  // ImageData
+      var w = s.width || s.videoWidth || 0;
+      var h = s.height || s.videoHeight || 0;
+      return w * h * 4;                       // img/canvas/video/ImageBitmap
+    } catch (e) { return 0; }
+  }
+  var glProtoOK = false;
+  function wrapGL(P) {
+    if (!P) { return; }
+    try {
+      if (P.__ffta2MetricsPatched || typeof P.createTexture !== 'function') { return; }
+      Object.defineProperty(P, '__ffta2MetricsPatched', { value: 1, enumerable: false });
+      var pairs = [
+        ['createTexture', 'deleteTexture', 't'],
+        ['createFramebuffer', 'deleteFramebuffer', 'f'],
+        ['createRenderbuffer', 'deleteRenderbuffer', 'r'],
+        ['createBuffer', 'deleteBuffer', 'b'],
+        ['createProgram', 'deleteProgram', 'p'],
+        ['createShader', 'deleteShader', 's'],
+        ['createVertexArray', 'deleteVertexArray', 'v']
+      ];
+      for (var i = 0; i < pairs.length; i++) {
+        (function (pair) {
+          var mk = pair[0], del = pair[1], key = pair[2];
+          if (typeof P[mk] === 'function') {
+            var oMk = P[mk];
+            P[mk] = function () { st.glc[key][0]++; return oMk.apply(this, arguments); };
+          }
+          if (typeof P[del] === 'function') {
+            var oDel = P[del];
+            P[del] = function () { st.glc[key][1]++; return oDel.apply(this, arguments); };
+          }
+        })(pairs[i]);
+      }
+      if (typeof P.texImage2D === 'function') {
+        var oTI = P.texImage2D;
+        P.texImage2D = function () {
+          st.txN++;
+          var a = arguments;
+          st.txB += (a.length >= 6 && typeof a[5] === 'number')
+            ? (a[3] || 0) * (a[4] || 0) * 4
+            : srcBytes(a[a.length - 1]);
+          return oTI.apply(this, arguments);
+        };
+      }
+      if (typeof P.texSubImage2D === 'function') {
+        var oTS = P.texSubImage2D;
+        P.texSubImage2D = function () {
+          st.tsxN++;
+          var a = arguments;
+          st.tsxB += (a.length >= 8 && typeof a[5] === 'number')
+            ? (a[4] || 0) * (a[5] || 0) * 4
+            : srcBytes(a[a.length - 1]);
+          return oTS.apply(this, arguments);
+        };
+      }
+      // v2.1: copyTexImage2D(t,l,ifmt,x,y,w,h,border) / copyTexSubImage2D(t,l,xo,yo,x,y,w,h)
+      if (typeof P.copyTexImage2D === 'function') {
+        var oCI = P.copyTexImage2D;
+        P.copyTexImage2D = function () {
+          st.ctN++; st.ctB += (arguments[5] || 0) * (arguments[6] || 0) * 4;
+          return oCI.apply(this, arguments);
+        };
+      }
+      if (typeof P.copyTexSubImage2D === 'function') {
+        var oCS = P.copyTexSubImage2D;
+        P.copyTexSubImage2D = function () {
+          st.ctN++; st.ctB += (arguments[6] || 0) * (arguments[7] || 0) * 4;
+          return oCS.apply(this, arguments);
+        };
+      }
+      // v2.1: texImage3D(t,l,ifmt,w,h,d,border,fmt,type,src) / texSubImage3D(t,l,xo,yo,zo,w,h,d,...)
+      if (typeof P.texImage3D === 'function') {
+        var oT3 = P.texImage3D;
+        P.texImage3D = function () {
+          st.t3N++; st.t3B += (arguments[3] || 0) * (arguments[4] || 0) * (arguments[5] || 1) * 4;
+          return oT3.apply(this, arguments);
+        };
+      }
+      if (typeof P.texSubImage3D === 'function') {
+        var oTS3 = P.texSubImage3D;
+        P.texSubImage3D = function () {
+          st.t3N++; st.t3B += (arguments[5] || 0) * (arguments[6] || 0) * (arguments[7] || 1) * 4;
+          return oTS3.apply(this, arguments);
+        };
+      }
+      if (typeof P.texStorage2D === 'function') {
+        var oTST = P.texStorage2D;
+        P.texStorage2D = function () {
+          st.tstN++;
+          st.txB += (arguments[3] || 0) * (arguments[4] || 0) * 4 * (arguments[1] || 1);
+          return oTST.apply(this, arguments);
+        };
+      }
+      glProtoOK = true;
+    } catch (e) { /* noop */ }
+  }
+  try {
+    wrapGL(window.WebGLRenderingContext && window.WebGLRenderingContext.prototype);
+    wrapGL(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype);
   } catch (e) { /* noop */ }
 
   // ------------------------------------------------------- eventos globales -
@@ -317,6 +516,17 @@
     var a = arr.slice().sort(function (x, y) { return x - y; });
     var i = Math.floor((p / 100) * (a.length - 1));
     return a[i];
+  }
+
+  // v2: top-N de un mapa {clave: cuenta} como "canvas:210,document:12"
+  function topN(map, n) {
+    var arr = [];
+    for (var k in map) arr.push([k, map[k]]);
+    if (!arr.length) return '';
+    arr.sort(function (a, b) { return b[1] - a[1]; });
+    var r = [];
+    for (var i = 0; i < arr.length && i < n; i++) r.push(arr[i][0] + ':' + arr[i][1]);
+    return r.join(',');
   }
 
   function collectSample() {
@@ -391,6 +601,21 @@
       dom: dom, cvn: cvn, cvmb: cvmb, cvr: cvr,
       ts: st.tSet, ti: st.tIv,
       la: st.lsnAdd, lr: st.lsnRem, ln: (st.lsnAdd - st.lsnRem),
+      // ---- v2: atribucion ----
+      law: 0, ltg: topN(st.lsnTgt, 3).slice(0, 60), lte: topN(st.lsnTyp, 3).slice(0, 60),
+      tc: st.glc.t[0], td: st.glc.t[1], tl: st.glc.t[0] - st.glc.t[1],
+      fc: st.glc.f[0], fd: st.glc.f[1], fl: st.glc.f[0] - st.glc.f[1],
+      rc: st.glc.r[0], rd: st.glc.r[1], rl: st.glc.r[0] - st.glc.r[1],
+      bc: st.glc.b[0], bd: st.glc.b[1], bl: st.glc.b[0] - st.glc.b[1],
+      pc: st.glc.p[0], pd: st.glc.p[1], pl: st.glc.p[0] - st.glc.p[1],
+      sc: st.glc.s[0], sd: st.glc.s[1], sl: st.glc.s[0] - st.glc.s[1],
+      vc: st.glc.v[0], vd: st.glc.v[1], vl: st.glc.v[0] - st.glc.v[1],
+      tx: st.txN, txb: +(st.txB / 1048576).toFixed(1),
+      tsx: st.tsxN, tsxb: +(st.tsxB / 1048576).toFixed(1), tst: st.tstN,
+      ct: st.ctN, ctb: +(st.ctB / 1048576).toFixed(1),
+      t3: st.t3N, t3b: +(st.t3B / 1048576).toFixed(1),
+      g2: st.g2, osc: st.osc,
+      // ---- fin v2 ----
       wmb: +(wmb / 1048576).toFixed(1), wg: Math.round(st.wasmGrowWin / 1024),
       ib: st.ib, ab: st.absn, ac: st.acN, gl: st.glN,
       wsn: st.wsN, wso: (typeof st.wsOpenFn === 'function') ? st.wsOpenFn() : -1,
@@ -398,6 +623,9 @@
       vis: (typeof document !== 'undefined' && document.visibilityState) ? document.visibilityState : '',
       evs: st.evs.slice(0, 8)
     };
+    for (var lk in st.lsnTgt) { sample.law += st.lsnTgt[lk]; }
+    if (!sample.ltg) { delete sample.ltg; }
+    if (!sample.lte) { delete sample.lte; }
     if (pf !== null) sample.pf = pf;
     pushOut(sample);
 
@@ -406,6 +634,9 @@
     st.rafN = 0; st.rafMs = 0; st.rafMax = 0;
     st.ltN = 0; st.ltMs = 0; st.ltMax = 0;
     st.gcWin = 0; st.wasmGrowWin = 0; st.evs = [];
+    st.lsnTgt = {}; st.lsnTyp = {};                  // v2
+    st.txN = 0; st.txB = 0; st.tsxN = 0; st.tsxB = 0; st.tstN = 0; // v2
+    st.ctN = 0; st.ctB = 0; st.t3N = 0; st.t3B = 0; // v2.1
     st.winStart = perfNow();
 
     if (window.__ffta2Metrics && window.__ffta2Metrics.running) {
@@ -446,6 +677,7 @@
     canvasCheck: (window.__ffta2Patch && window.__ffta2Patch.canvasCheck)
       ? String(window.__ffta2Patch.canvasCheck()).slice(0, 200) : null,
     rafOK: rafOK,
+    glProto: glProtoOK,   // v2: prototipos WebGL parcheados (creacion de objetos contada)
     wasmOK: wasmOK,
     heapOK: (function () { try { return !!(performance.memory && performance.memory.usedJSHeapSize); } catch (e16) { return false; } })()
   };

@@ -178,6 +178,7 @@ To diagnose performance problems (e.g. **"combat starts smooth, FPS tank after a
 
 1. Connect the phone over USB (or Wi-Fi with `dev.bat connect`), open the game and load your save.
 2. On the PC: `dev.bat metrics` (or `dev.bat metrics 2` for 2 s polling). You get one status line per cycle.
+   - **v2 — viewport experiment**: `dev.bat metrics --vw 1280` forces a 1280 px CSS width (the page reloads itself at session start) to test whether the GPU memory leak shrinks with fewer pixels. It only lives while the command runs: Ctrl+C and everything is back to normal.
 3. **Play and reproduce the problem.** Optional: `adb shell svc power stayon usb` to keep the screen on.
 4. Mark key moments from **another** console: `dev.bat metrics-mark combat start`, `dev.bat metrics-mark fps drop`, etc.
 5. When done: **Ctrl+C**. Everything is in `metric.log` (project root, JSON-lines, accumulates across sessions).
@@ -202,6 +203,11 @@ To diagnose performance problems (e.g. **"combat starts smooth, FPS tank after a
 | `cvn` / `cvmb` / `cvr` | Canvas count, backing-store MB (w·h·4) and whether any canvas **was resized** |
 | `ts` / `ti` | Active setTimeout/setInterval (growth = timer leak) |
 | `la` / `lr` / `ln` | Window add/removeEventListener + net (growth = listener leak) |
+| `law` / `ltg` / `lte` | *(v2)* listeners added in the window, **top-3 by target** (`"canvas:210,document:12"`) and **by type** on window/document (`"pointermove:180"`) |
+| `tc`/`td`/`tl` · `fc`/`fd`/`fl` · `rc`/`rd`/`rl` · `bc`/`bd`/`bl` · `pc`/`pd`/`pl` · `sc`/`sd`/`sl` · `vc`/`vd`/`vl` | *(v2)* WebGL objects accumulated **created/deleted/live** (textures, framebuffers, renderbuffers, buffers, programs, shaders, vertex arrays). `tl`/`fl` growing during combat = unreleased GL objects |
+| `tx` / `txb` | *(v2)* `texImage2D` calls in the window and **estimated MB uploaded to the GPU** |
+| `tsx` / `tsxb` / `tst` | *(v2)* same for `texSubImage2D`, plus `texStorage2D` calls |
+| `g2` / `osc` | *(v2)* 2D contexts and `OffscreenCanvas` created |
 | `wmb` / `wg` | Tracked WebAssembly memory in MB (the NDS emulator core!) and KB grown |
 | `ib` / `ab` / `ac` / `gl` | Cumulative: `createImageBitmap`, `AudioBufferSourceNode.start`, `AudioContext`, WebGL contexts created |
 | `wsn` / `wso` | Total / open WebSockets |
@@ -214,7 +220,7 @@ To diagnose performance problems (e.g. **"combat starts smooth, FPS tank after a
 | Field | Meaning |
 |-------|---------|
 | `pss` / `gfx` / `jav` / `nheap` | Total PSS, **Graphics (GPU)** memory, Java Heap and Native Heap in MB (`dumpsys meminfo`) |
-| `cpu` / `cpuTop` | CPU % of the app + child processes; busiest child (`dumpsys cpuinfo`) |
+| `cpu` / `cpuM` / `cpuR` / `cpuN` | *(v2)* real CPU % of **all** package processes via `/proc/<pid>/stat` deltas (`dumpsys cpuinfo` returned 0 % almost always on the A16), split into **main** vs **renderer** (sandboxed/privileged) process and process count. The % is relative to ONE core: above 100 is normal on an 8-core |
 | `temp` | Battery temperature in °C (`dumpsys battery`) |
 | `thm` | Thermal status if the device reports one (none/light/moderate/…) |
 | `fmin` / `fmax` | Current per-core frequencies in kHz — **if `fmax` drops while `temp` rises, that's thermal throttling** |
@@ -229,7 +235,11 @@ To diagnose performance problems (e.g. **"combat starts smooth, FPS tank after a
 | FPS drop + `fmax` falls + `temp` rises | **Thermal throttling** (chip protecting itself) |
 | FPS drop + `hu`/`pss`/`dom`/`ts` keep growing | **Leak** (JS, DOM, timers or listeners) |
 | FPS drop + `rms`/`lt` grow with stable memory | The game/emulator **accumulates per-frame work** |
-| `gfx` grows non-stop | **GPU texture leak** (canvas/WebGL not released) |
+| `gfx` grows non-stop | **GPU memory leak** (canvas/WebGL not released) |
+| `gfx` grows **and** `tl`/`fl` grow | The GPU leak is **the game's own GL objects** (textures/framebuffers not released) |
+| `gfx` grows but `tl`/`fl` stable | Accumulation **inside the renderer** (Chromium raster/texture cache), not the game's — try `--vw` to cut pixels |
+| Huge `txb` per window with stable live counts | **Texture churn**: the game keeps re-uploading textures |
+| `cpuM`/`cpuR` grow over time | CPU cost is rising (main = wrapper, renderer = game) |
 | Repeated `wg` > 0 / `wmb` grows | The emulator grows its **WASM memory** (game state) |
 | `webglcontextlost` in `ev` | The GPU killed the context (GPU memory exhausted) |
 
@@ -305,7 +315,7 @@ It doesn't touch the `userAgent` (it only pins it to Chrome desktop in WebSettin
 
 | Command         | Description                                                  |
 |-----------------|--------------------------------------------------------------|
-| `metrics`       | Records FPS/jank/JS heap/canvas/PSS/CPU/temperature to `metric.log` while you play. Ctrl+C to stop. Optional: polling seconds (2–30): `dev.bat metrics 2` |
+| `metrics`       | Records FPS/jank/JS heap/canvas/PSS/CPU/temperature to `metric.log` while you play. Ctrl+C to stop. Optional: polling seconds (2–30): `dev.bat metrics 2`. **v2**: live GL textures/framebuffers, MB uploaded to GPU, listeners by target, main/renderer CPU. Viewport experiment: `dev.bat metrics --vw 1280` (reloads the page; lives only for this session) |
 | `metrics-mark`  | Writes a timestamped event into `metric.log`, from **another** console while `metrics` runs: `dev.bat metrics-mark combat start` |
 | `metrics-view`  | Summary + automatic findings for the last session (all of them: `dev.bat metrics-view all`) |
 
