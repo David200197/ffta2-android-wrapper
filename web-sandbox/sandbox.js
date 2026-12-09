@@ -21,6 +21,14 @@
  *   PW_CHANNEL=chromium  -> Chromium empaquetado por Playwright
  *   PW_CHANNEL=          -> Chromium empaquetado (sin channel)
  *
+ * MODO TELEFONO (--phone): en vez de abrir Chrome de escritorio, abre el
+ * Chrome REAL del telefono Android conectado por USB (adb + Chrome DevTools Protocol,
+ * via adb). Misma interceptacion/inyeccion de patch.js; la pantalla, el DPR y
+ * el rendimiento son los del telefono (los flags de dispositivo se ignoran).
+ * Requisitos: adb en el PATH, Depuracion USB activada y autorizada, y Chrome
+ * (com.android.chrome) instalado en el telefono. Ojo: es Chrome, no el WebView
+ * de la app; para medir fielmente el WebView usa la app + `dev.bat metrics`.
+ *
  * Uso:  node sandbox.js [opciones]      (ver --help)
  */
 
@@ -83,6 +91,15 @@ function injectPatch(html, patch) {
   return { html: inject + html, mode: 'prepend' };
 }
 
+/** Rechaza si la promesa no termina a tiempo (el modo --phone puede colgarse). */
+function withTimeout(p, ms, label) {
+  let t;
+  return Promise.race([
+    p,
+    new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`timeout ${ms}ms en ${label}`)), ms); }),
+  ]).finally(() => clearTimeout(t));
+}
+
 function readPatch(file) {
   try {
     return fs.readFileSync(file, 'utf8');
@@ -107,6 +124,14 @@ Dispositivo simulado
   --device <nombre>  ${Object.keys(DEVICES).join(' | ')}         (def: pixel7)
   --portrait         Vertical (def: horizontal, como sensorLandscape)
   --width <px> --height <px> --dpr <n>   Sobrescriben el dispositivo
+
+Telefono real (Android por USB, Chrome del telefono)
+  --phone            Abre el navegador en el telefono en vez de en el PC
+  --serial <id>      Serie del dispositivo si hay varios (adb devices)
+  --pkg <paquete>    Navegador del telefono                 (def: com.android.chrome)
+  --cdp-port <n>     Puerto local para adb forward          (def: 9222)
+  --socket <nombre>  Socket DevTools del navegador          (def: chrome_devtools_remote)
+                     (ignora --device/--portrait/--width/--height/--dpr/--fresh/--headless)
 
 Ejecucion
   --shot             Modo no interactivo: carga, informa, captura y sale
@@ -153,6 +178,11 @@ async function main() {
         wait: { type: 'string', default: '4000' },
         headless: { type: 'boolean', default: false },
         fresh: { type: 'boolean', default: false },
+        phone: { type: 'boolean', default: false },
+        serial: { type: 'string' },
+        pkg: { type: 'string', default: 'com.android.chrome' },
+        'cdp-port': { type: 'string', default: '9222' },
+        socket: { type: 'string' },
         sw: { type: 'boolean', default: false },
         quiet: { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
@@ -174,7 +204,7 @@ async function main() {
   const height = Number(o.height) || (o.portrait ? dev.h : dev.w);
   const dpr = Number(o.dpr) || dev.dpr;
   const patchFile = path.resolve(o.patch);
-  const headless = o.headless || o.shot;
+  const headless = !o.phone && (o.headless || o.shot);
   const waitMs = Number(o.wait) || 0;
 
   // Hosts cuyo HTML principal se parchea: ffta2.dev (+subdominios) y el host de --url
@@ -197,9 +227,15 @@ async function main() {
   console.log(c.cyan('web-sandbox'));
   console.log(`  url      ${o.url}`);
   console.log(`  patch    ${o['no-patch'] ? c.yellow('(desactivado)') : patchFile}`);
-  console.log(`  pantalla ${width}x${height} @${dpr}x ${o.portrait ? 'vertical' : 'horizontal'} (${o.device})`);
-  console.log(`  chrome   ${channel ? channel : '(Chromium empaquetado)'}`);
-  console.log(`  modo     ${o.shot ? 'shot' : headless ? 'headless' : 'interactivo'}${o.fresh ? ' · perfil temporal' : ' · perfil .profile/'}\n`);
+  if (o.phone) {
+    console.log(`  pantalla ${c.yellow('(la real del telefono)')}`);
+    console.log(`  chrome   ${o.pkg} en el telefono (adb + CDP)${o.serial ? ` · serie ${o.serial}` : ''}`);
+    console.log(`  modo     ${o.shot ? 'shot' : 'interactivo'} · telefono por USB\n`);
+  } else {
+    console.log(`  pantalla ${width}x${height} @${dpr}x ${o.portrait ? 'vertical' : 'horizontal'} (${o.device})`);
+    console.log(`  chrome   ${channel ? channel : '(Chromium empaquetado)'}`);
+    console.log(`  modo     ${o.shot ? 'shot' : headless ? 'headless' : 'interactivo'}${o.fresh ? ' · perfil temporal' : ' · perfil .profile/'}\n`);
+  }
 
   // ---- contexto del navegador (equivalente a los WebSettings de MainActivity)
   const ctxOpts = {
@@ -214,7 +250,80 @@ async function main() {
 
   let browser = null;
   let context;
-  if (o.fresh) {
+  let phoneCleanup = null;
+  if (o.phone) {
+    // Telefono real por adb + Chrome DevTools Protocol (mas fiable que _android
+    // de Playwright, que se colgaba en launchBrowser). Pasos:
+    //   1) adb start-server / adb devices      2) abrir Chrome en el telefono
+    //   3) adb forward tcp:PORT -> socket devtools  4) chromium.connectOverCDP
+    const { execFileSync } = require('child_process');
+    const port = Number(o['cdp-port']) || 9222;
+    const adb = (args, timeout = 20000) =>
+      execFileSync('adb', args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
+    const step0 = (m) => console.log(c.dim(`· ${m}`));
+    const die = (m, hint) => {
+      console.error(c.red(`✖ ${m}`));
+      if (hint) console.error(c.yellow(`  ${hint}`));
+      process.exit(1);
+    };
+
+    try { adb(['start-server']); } catch (e) {
+      die('no se pudo ejecutar `adb start-server`.', 'Instala Android platform-tools y ponlo en el PATH (comprueba: adb version).');
+    }
+    let serials = [];
+    try {
+      serials = adb(['devices']).split(/\r?\n/).slice(1)
+        .map((l) => l.trim().split(/\s+/)).filter((a) => a[1] === 'device').map((a) => a[0]);
+    } catch (e) { die(`adb devices fallo: ${e.message}`); }
+    if (o.serial) serials = serials.filter((x) => x === o.serial);
+    if (!serials.length) die('no hay ningun telefono Android conectado/autorizado.', 'Activa Depuracion USB, acepta el dialogo de autorizacion y revisa: adb devices');
+    const serial = serials[0];
+    if (serials.length > 1) console.log(c.yellow(`⚠ varios dispositivos; uso ${serial} (elige con --serial)`));
+    const A = (args, t) => adb(['-s', serial, ...args], t);
+    let model = '';
+    try { model = A(['shell', 'getprop', 'ro.product.model']).trim(); } catch {}
+    console.log(c.green(`📱 ${model || 'telefono'} (${serial})`));
+
+    // 2) abrir el navegador del telefono (si ya esta abierto, solo lo trae al frente)
+    step0(`abriendo ${o.pkg} en el telefono…`);
+    try {
+      A(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', 'about:blank', '-p', o.pkg]);
+    } catch (e) { die(`no se pudo abrir ${o.pkg}: ${e.message.split('\n')[0]}`, 'Comprueba que el paquete esta instalado (adb shell pm list packages | findstr chrome).'); }
+
+    // 3) reenviar el socket de DevTools del navegador
+    const sock = o.socket || 'chrome_devtools_remote';
+    step0(`adb forward tcp:${port} -> localabstract:${sock}`);
+    try { A(['forward', `tcp:${port}`, `localabstract:${sock}`]); } catch (e) {
+      die(`adb forward fallo: ${e.message.split('\n')[0]}`, `¿Puerto ${port} ocupado? Prueba --cdp-port 9333`);
+    }
+    phoneCleanup = () => { try { A(['forward', '--remove', `tcp:${port}`]); } catch {} };
+
+    // esperar a que DevTools responda
+    let ok = false, lastErr = '';
+    for (let k = 0; k < 20 && !ok; k++) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) });
+        if (r.ok) { ok = true; const v = await r.json(); step0(`DevTools OK: ${v.Browser || '?'}`); }
+      } catch (e) { lastErr = e.message; await new Promise((r) => setTimeout(r, 500)); }
+    }
+    if (!ok) {
+      phoneCleanup();
+      die(`DevTools del telefono no responde (${lastErr}).`,
+        'Abre Chrome en el telefono, comprueba que la Depuracion USB esta activa y que no usas otro Chrome distinto (o usa --socket).');
+    }
+
+    // 4) conectar Playwright
+    step0('conectando Playwright por CDP…');
+    try {
+      browser = await withTimeout(chromium.connectOverCDP(`http://127.0.0.1:${port}`), 30000, 'connectOverCDP');
+    } catch (e) {
+      phoneCleanup();
+      die(`connectOverCDP fallo: ${e.message}`);
+    }
+    context = browser.contexts()[0];
+    if (!context) { phoneCleanup(); die('Chrome no expuso ningun contexto por CDP.'); }
+    step0('conectado');
+  } else if (o.fresh) {
     browser = await chromium.launch(launchOpts);
     context = await browser.newContext(ctxOpts);
   } else {
@@ -224,9 +333,8 @@ async function main() {
   // ---- CAPA 1: interceptar el HTML principal e inyectar patch.js
   const stats = { intercepted: 0, skipped: 0 };
 
-  await context.route(
-    (url) => isTargetHost(url.hostname),
-    async (route) => {
+  const routeHandler = async (route) => {
+    {
       const req = route.request();
       const isMainDoc =
         req.isNavigationRequest() && req.frame().parentFrame() === null && req.resourceType() === 'document';
@@ -268,7 +376,34 @@ async function main() {
         return route.continue().catch(() => {});
       }
     }
-  );
+  };
+
+  let useWatchReload = true;
+  const step = (m) => console.log(c.dim(`· ${m}`));
+  if (o.phone) {
+    step('modo telefono: patch.js se inyecta por CDP (Page.addScriptToEvaluateOnNewDocument), sin interceptar red');
+  } else try {
+    step('instalando interceptacion de red (context.route)…');
+    await withTimeout(
+      context.route((url) => isTargetHost(url.hostname), routeHandler),
+      o.phone ? 15000 : 60000,
+      'context.route'
+    );
+    step('interceptacion lista');
+  } catch (e) {
+    if (!o.phone) throw e;
+    console.log(c.yellow(`⚠ ${e.message}. Plan B: inyecto patch.js con addInitScript (sin interceptar red).`));
+    if (!o['no-patch']) {
+      const guard = "if (!/(^|\\.)ffta2\\.dev$/.test(location.hostname) || window.top !== window) return;";
+      await withTimeout(
+        context.addInitScript({ content: `(function(){${guard}\n${readPatch(patchFile)}\n})();` }),
+        15000,
+        'addInitScript'
+      ).catch((e2) => console.log(c.red(`✖ addInitScript: ${e2.message}`)));
+      useWatchReload = false;
+      console.log(c.dim('  (plan B: el patch se lee UNA vez; si lo editas, reinicia el sandbox)'));
+    }
+  }
 
   // ---- logs de la pagina + CAPA 2 (inyeccion tardia)
   const clean = (s) => s.replace(/%c/g, '').replace(/color:#3fa9ff;font-weight:bold\s?/g, '');
@@ -312,8 +447,53 @@ async function main() {
   }
 
   context.on('page', wire);
-  const page = context.pages()[0] || (await context.newPage());
+  step('obteniendo pestana…');
+  let page = context.pages()[0];
+  if (!page) {
+    try {
+      page = await withTimeout(context.newPage(), 15000, 'newPage');
+    } catch (e) {
+      console.log(c.red(`✖ ${e.message}`));
+      console.log(c.yellow('  No se pudo abrir pestana. Cierra Chrome en el telefono y reintenta.'));
+      process.exit(1);
+    }
+  }
+  step(`pestana lista (${page.url() || 'sin url'})`);
+  // ---- telefono: UA de escritorio + patch.js como script de "documento nuevo"
+  // (corre ANTES que cualquier script de la pagina, ignora la CSP y se aplica a
+  // cada navegacion). Se guarda el id para poder reemplazarlo si editas patch.js.
+  const phonePages = new Map(); // page -> { cdp, id }
+  function phoneSource() {
+    const guard = "if (!/(^|\\.)ffta2\\.dev$/.test(location.hostname) || window.top !== window) return;";
+    return `(function(){${guard}\n${readPatch(patchFile)}\n})();`;
+  }
+  async function phoneInstall(pg) {
+    let st = phonePages.get(pg);
+    if (!st) {
+      st = { cdp: await withTimeout(context.newCDPSession(pg), 10000, 'newCDPSession'), id: null };
+      phonePages.set(pg, st);
+      // Chrome solo aplica los scripts de "documento nuevo" si el dominio Page
+      // esta habilitado en ESTA sesion CDP (el UA override no lo necesita, por
+      // eso el UA funcionaba y el patch no).
+      await st.cdp.send('Page.enable');
+      await st.cdp.send('Network.setUserAgentOverride', { userAgent: DESKTOP_UA });
+      pg.on('close', () => phonePages.delete(pg));
+    }
+    if (o['no-patch']) return;
+    if (st.id) await st.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: st.id }).catch(() => {});
+    const r = await st.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: phoneSource() });
+    st.id = r.identifier;
+    step(`init script CDP registrado (id ${st.id})`);
+  }
+  if (o.phone) {
+    try {
+      await phoneInstall(page);
+      step('user-agent de escritorio + patch.js (init script CDP) listos');
+    } catch (e) { console.log(c.yellow(`⚠ no se pudo preparar la pestana del telefono: ${e.message}`)); }
+    context.on('page', (pg) => phoneInstall(pg).catch((e) => console.log(c.yellow(`⚠ pestana nueva: ${e.message}`))));
+  }
   context.pages().forEach(wire);
+  wire(page);
 
   const active = () => context.pages().filter((p) => !p.isClosed()).slice(-1)[0] || page;
 
@@ -351,6 +531,7 @@ async function main() {
   }
 
   async function goto() {
+    step(`navegando a ${o.url}…`);
     await page.goto(o.url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) =>
       console.log(c.red(`✖ goto: ${e.message}`))
     );
@@ -362,6 +543,7 @@ async function main() {
     closing = true;
     try { await context.close(); } catch {}
     try { if (browser) await browser.close(); } catch {}
+    try { if (phoneCleanup) phoneCleanup(); } catch {}
     process.exit(code);
   }
 
@@ -383,13 +565,14 @@ async function main() {
     await report('estado inicial');
   }
 
-  if (!o['no-watch'] && !o['no-patch']) {
+  if (!o['no-watch'] && !o['no-patch'] && useWatchReload) {
     let t;
     fs.watch(path.dirname(patchFile), (ev, fname) => {
       if (fname !== path.basename(patchFile)) return;
       clearTimeout(t);
       t = setTimeout(async () => {
         console.log(c.cyan('↻ patch.js cambio, recargando…'));
+        if (o.phone) for (const pg of [...phonePages.keys()]) await phoneInstall(pg).catch((e) => console.log(c.red(e.message)));
         await active().reload({ waitUntil: 'domcontentloaded' }).catch((e) => console.log(c.red(e.message)));
       }, 250);
     });
