@@ -53,7 +53,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.3.1';
+  const VERSION = '4.3.2';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -141,6 +141,12 @@
     // DESACTIVADO (4.3.1): con 2/3 el mapa se agranda mucho y el juego es injugable.
     // El juego usa canvas.width/height para su propia escala/camara.
     RENDER_SCALE: 1,
+    // EXPERIMENTO (4.3.2): fuerza willReadFrequently:true en getContext('2d').
+    // Chrome avisa de que el juego hace muchos getImageData (readbacks desde
+    // GPU, lentos). Con true esos canvas 2D pasan a CPU: sin readback GPU->CPU y
+    // sin textura GPU propia. Prueba: pon true y compara FPS y 'gfx'. Si el
+    // juego dibuja esos canvas hacia WebGL con frecuencia, puede ir peor.
+    READ_FREQUENTLY_2D: true,
     // Solo se escalan canvas cuyo ancho logico sea >= este valor (los pequenos
     // -minimapa, iconos- se dejan intactos).
     RENDER_MIN_W: 1000,
@@ -294,6 +300,24 @@
       log('RENDER_SCALE: backing-store de canvas >= ' + CONFIG.RENDER_MIN_W + 'px a x' + S.toFixed(3));
     } catch (e) {
       warn('ERROR instalando RENDER_SCALE:', e);
+    }
+  }
+
+  // ===== 0d) READ_FREQUENTLY_2D (experimento, 4.3.2) ========================
+  if (CONFIG.READ_FREQUENTLY_2D && window.HTMLCanvasElement) {
+    try {
+      const gc2 = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        if (type === '2d') {
+          attrs = (attrs && typeof attrs === 'object') ? Object.assign({}, attrs) : {};
+          if (attrs.willReadFrequently === undefined) attrs.willReadFrequently = true;
+          return gc2.call(this, type, attrs);
+        }
+        return gc2.apply(this, arguments);
+      };
+      log('READ_FREQUENTLY_2D: getContext("2d") fuerza willReadFrequently:true');
+    } catch (e) {
+      warn('ERROR instalando READ_FREQUENTLY_2D:', e);
     }
   }
 
