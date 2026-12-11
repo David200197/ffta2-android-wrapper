@@ -1,6 +1,7 @@
 package com.ffta2.wrapper
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import android.webkit.CookieManager
@@ -33,7 +34,12 @@ import java.net.URL
  */
 class PatchWebViewClient(
     context: Context,
-    private val onRenderProcessGone: () -> Unit = {}
+    private val onRenderProcessGone: () -> Unit = {},
+    // (v4.5) Ciclos de carga de página (hilo UI): el mando los usa para poner
+    // la burbuja en modo "spinner" mientras navega un enlace y cerrar el
+    // acceso rápido / mando virtual que estuvieran abiertos.
+    private val onLoadStarted: () -> Unit = {},
+    private val onLoadFinished: () -> Unit = {}
 ) : WebViewClient() {
 
     private val appContext = context.applicationContext
@@ -129,9 +135,17 @@ class PatchWebViewClient(
         }
     }
 
+    // (v4.5) Empieza la carga de una página (frame principal): aviso al
+    // mando — burbuja -> spinner. La llamada a super es no-op, higiene.
+    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        super.onPageStarted(view, url, favicon)
+        onLoadStarted()
+    }
+
     // ---------------- CAPA 3: red de seguridad ----------------
     override fun onPageFinished(view: WebView?, url: String?) {
         super.onPageFinished(view, url)
+        onLoadFinished() // (v4.5) fin de la carga: fuera el spinner
         val v = view ?: return
         val host = Uri.parse(v.url ?: return).host
         if (!isFfta2Host(host)) return

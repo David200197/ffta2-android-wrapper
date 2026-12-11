@@ -52,8 +52,8 @@ class GamepadOverlay(
         private const val REPEAT_DELAY_MS = 450L
         private const val REPEAT_EVERY_MS = 45L
 
-        // 7 botones en el menú radial (paso = 360/7 ≈ 51.43°)
-        private const val RADIAL_STEP = 360f / 7f
+        // 8 botones en el menú radial (paso = 360/8 = 45°)
+        private const val RADIAL_STEP = 360f / 8f
 
         private const val PREFS = "gamepad"
     }
@@ -81,7 +81,7 @@ class GamepadOverlay(
         val rect = RectF()
     }
 
-    private enum class Act { ESC, ATK, ENTER, GAMEPAD, HELP, CLOSE, BOOSTER }
+    private enum class Act { ESC, ATK, ENTER, ALT, GAMEPAD, HELP, CLOSE, BOOSTER }
     private class Btn(val act: Act, val label: String, val angleDeg: Float)
 
     private val kEsc = Key("Esc", KeyEvent.KEYCODE_ESCAPE, 1, jsEventKey = "Escape")
@@ -92,6 +92,9 @@ class GamepadOverlay(
     private val kS = Key("\u2193", KeyEvent.KEYCODE_S, 31, repeat = true, slide = true)
     private val kD = Key("\u2192", KeyEvent.KEYCODE_D, 32, repeat = true, slide = true)
     private val kEnter = Key("\u21B5", KeyEvent.KEYCODE_ENTER, 28)
+    // ALT (v4.5): pedido para el juego. ScanCode 56 = KEY_LEFTALT de Linux,
+    // mismo patrón que el resto de las teclas.
+    private val kAlt = Key("Alt", KeyEvent.KEYCODE_ALT_LEFT, 56)
 
     private val kUp = Key("\u2191", KeyEvent.KEYCODE_DPAD_UP, 103, repeat = true, slide = true)
     private val kLeft = Key("\u2190", KeyEvent.KEYCODE_DPAD_LEFT, 105, repeat = true, slide = true)
@@ -191,7 +194,11 @@ class GamepadOverlay(
         cells = listOf(Cell(kEnter, 0, 0, rowSpan = 3)) +
             digits.mapIndexed { i, k -> Cell(k, 1 + i % 3, i / 3) }
     )
-    private val escPad = PadView(1, 1, allowSlide = false, cells = listOf(Cell(kEsc, 0, 0)))
+    // ESC + ALT juntos arriba a la izquierda (v4.5)
+    private val escPad = PadView(
+        2, 1, allowSlide = false,
+        cells = listOf(Cell(kEsc, 0, 0), Cell(kAlt, 1, 0))
+    )
     private val closeBtn = CloseButton()
     private val modeSwitch = ModeSwitch()
     private val bubble = Bubble()
@@ -210,6 +217,9 @@ class GamepadOverlay(
     private var isRadialOn = false
     private var isHelpOn = false
     private var isBoosterOn = false
+
+    // (v4.5) true mientras el WebView carga una página (modo spinner)
+    private var isLoading = false
 
     private var insetL = 0
     private var insetR = 0
@@ -416,6 +426,24 @@ class GamepadOverlay(
         radialMenu.invalidate()
     }
 
+    /**
+     * (v4.5) Ciclo de carga de página: mientras el WebView carga un enlace,
+     * la burbuja (puntero) pasa a modo spinner y cualquier modo abierto
+     * —acceso rápido, mando, ayuda o panel ⚡— se cierra solo. Al terminar
+     * la carga, la burbuja vuelve a su aspecto normal.
+     */
+    fun setLoading(loading: Boolean) {
+        if (loading == isLoading) return
+        isLoading = loading
+        if (loading) {
+            if (isBoosterOn) hideBoosterPanel()
+            if (isHelpOn) hideHelp()
+            if (isRadialOn) setRadialActive(false)
+            if (isGamepadOn) setGamepadActive(false)
+        }
+        bubble.setLoading(loading)
+    }
+
     fun releaseAll() {
         leftPad.cancelAll()
         rightPad.cancelAll()
@@ -460,6 +488,17 @@ class GamepadOverlay(
             color = Color.argb(110, 110, 120, 150)
         }
 
+        // (v4.5) Modo spinner: mientras el WebView carga una página, el punto
+        // central de la burbuja se sustituye por un arco giratorio azul.
+        private val spinnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3.5f)
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(255, 95, 150, 255)
+        }
+        private var loading = false
+            private set
+
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         private var downRawX = 0f
         private var downRawY = 0f
@@ -488,6 +527,21 @@ class GamepadOverlay(
             postDelayed(fade, 2500)
         }
 
+        /** (v4.5) Puntero ↔ spinner según si la página está cargando. */
+        fun setLoading(on: Boolean) {
+            if (loading == on) return
+            loading = on
+            if (on) {
+                // Siempre opaco mientras carga (sin el fundido al 45%)
+                animate().cancel()
+                removeCallbacks(fade)
+                alpha = 1f
+            } else {
+                postDelayed(fade, 2500)
+            }
+            invalidate()
+        }
+
         override fun onDraw(c: Canvas) {
             val cx = width / 2f
             val cy = height / 2f
@@ -495,7 +549,16 @@ class GamepadOverlay(
             c.drawCircle(cx, cy + dp(1f), r + dp(3f), halo)
             c.drawCircle(cx, cy, r, fill)
             c.drawCircle(cx, cy, r, ring)
-            c.drawCircle(cx, cy, r * 0.45f, core)
+            if (loading) {
+                // Arco giratorio (~1 vuelta/segundo, hueco de 110°)
+                val t = (SystemClock.uptimeMillis() % 1100L) / 1100f
+                val sr = r * 0.48f
+                val arc = RectF(cx - sr, cy - sr, cx + sr, cy + sr)
+                c.drawArc(arc, t * 360f, 250f, false, spinnerPaint)
+                postInvalidateOnAnimation()
+            } else {
+                c.drawCircle(cx, cy, r * 0.45f, core)
+            }
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -549,17 +612,18 @@ class GamepadOverlay(
         private val ringRadius = dp(112f)
         private val totalRadius = ringRadius + buttonRadius
 
-        // 7 botones a ~51.43° desde arriba (sentido horario). El ⚡ (BOOSTER)
+        // 8 botones a 45° desde arriba (sentido horario). El ⚡ (BOOSTER)
         // abre el panel del Booster Mode; iluminado = Modo Prioridad activo;
         // punto ámbar = falta el permiso "No molestar".
         private val buttons = listOf(
             Btn(Act.ESC,     "ESC",    -90f),
             Btn(Act.ATK,     "ATK",    -90f + 1 * RADIAL_STEP),
             Btn(Act.ENTER,   "\u21B5", -90f + 2 * RADIAL_STEP),
-            Btn(Act.GAMEPAD, "",       -90f + 3 * RADIAL_STEP),
-            Btn(Act.BOOSTER, "",       -90f + 4 * RADIAL_STEP),
-            Btn(Act.HELP,    "?",      -90f + 5 * RADIAL_STEP),
-            Btn(Act.CLOSE,   "\u2715", -90f + 6 * RADIAL_STEP)
+            Btn(Act.ALT,     "ALT",    -90f + 3 * RADIAL_STEP),
+            Btn(Act.GAMEPAD, "",       -90f + 4 * RADIAL_STEP),
+            Btn(Act.BOOSTER, "",       -90f + 5 * RADIAL_STEP),
+            Btn(Act.HELP,    "?",      -90f + 6 * RADIAL_STEP),
+            Btn(Act.CLOSE,   "\u2715", -90f + 7 * RADIAL_STEP)
         )
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(85, 0, 0, 0) }
@@ -746,6 +810,8 @@ class GamepadOverlay(
 
         private fun drawLabel(c: Canvas, label: String, cx: Float, cy: Float, r: Float) {
             textPaint.textSize = when {
+                // (v4.5) el "?" de ayuda se agrandó un poco
+                label == "?" -> r * 0.85f
                 label.length >= 3 -> r * 0.55f
                 label.length == 1 && label[0].code > 0x2000 -> r * 0.9f
                 else -> r * 0.72f
@@ -755,7 +821,8 @@ class GamepadOverlay(
         }
 
         private fun drawEnterIcon(c: Canvas, cx: Float, cy: Float, r: Float) {
-            val s = r * 0.85f
+            // (v4.5) s reducido 0.85 -> 0.66: antes sobresalía demasiado
+            val s = r * 0.66f
             val body = Path()
             body.moveTo(cx + 0.5f * s, cy - 0.65f * s)
             body.lineTo(cx + 0.5f * s, cy + 0.25f * s)
@@ -790,7 +857,8 @@ class GamepadOverlay(
 
         // Rayo del botón ⚡ (Booster Mode)
         private fun drawBoltIcon(c: Canvas, cx: Float, cy: Float, r: Float) {
-            val s = r * 0.85f
+            // (v4.5) s reducido 0.85 -> 0.62: era el icono más grande del aro
+            val s = r * 0.62f
             val p = Path()
             p.moveTo(cx - 0.10f * s, cy - 1.00f * s)
             p.lineTo(cx - 0.75f * s, cy + 0.18f * s)
@@ -818,6 +886,7 @@ class GamepadOverlay(
                 Act.ESC -> pressKey(kEsc)
                 Act.ATK -> pressKey(digits[0])
                 Act.ENTER -> pressKey(kEnter)
+                Act.ALT -> pressKey(kAlt)
                 else -> {}
             }
         }
@@ -827,6 +896,7 @@ class GamepadOverlay(
                 Act.ESC -> releaseKey(kEsc)
                 Act.ATK -> releaseKey(digits[0])
                 Act.ENTER -> releaseKey(kEnter)
+                Act.ALT -> releaseKey(kAlt)
                 else -> {}
             }
         }
@@ -1282,12 +1352,17 @@ class GamepadOverlay(
 BUBBLE (white circle)
   Double-tap: open the radial menu.
   Drag: move it anywhere on screen.
+  Spinner: a page is loading (open
+  modes close automatically).
 
 CENTER D-PAD (cross)
   8-way movement joystick (WASD / Arrows).
 
 ESC
   Press the Escape key.
+
+ALT
+  Press the Alt key.
 
 ATK
   Press the attack key (1).
@@ -1297,6 +1372,7 @@ ENTER (enter symbol)
 
 GAMEPAD (d-pad icon)
   Open the classic gamepad overlay.
+  ESC and ALT sit at the top-left.
 
 BOOSTER (bolt icon)
   Open Booster Mode: priority mode

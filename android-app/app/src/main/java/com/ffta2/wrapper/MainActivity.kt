@@ -188,20 +188,29 @@ class MainActivity : Activity() {
         //     WebView quedaba SIN PatchWebViewClient -> sin patch tras minimizar
         //     y que Android recreara la Activity);
         //  2) solo después cargar / restaurar.
-        val client = PatchWebViewClient(this) {
-            // Render process muerto (poca RAM). OJO: si el selector de ROM esta
-            // abierto en ese momento, recrear encima romperia el callback (el
-            // resultado llegaria a un WebView destruido): en ese caso la partida
-            // ya esta perdida y cerramos limpio.
-            runOnUiThread {
-                if (pendingFileCallback != null) {
-                    closeGame()
-                } else {
-                    isRelaunching = true
-                    recreate()
+        // v4.5 — además de avisar de los renderer muertos, el cliente avisa de
+        // los ciclos de carga de página (onPageStarted/onPageFinished): mientras
+        // carga un enlace, la burbuja del mando pasa a modo spinner y se cierra
+        // cualquier modo abierto (acceso rápido o mando virtual).
+        val client = PatchWebViewClient(
+            this,
+            onRenderProcessGone = {
+                // Render process muerto (poca RAM). OJO: si el selector de ROM esta
+                // abierto en ese momento, recrear encima romperia el callback (el
+                // resultado llegaria a un WebView destruido): en ese caso la partida
+                // ya esta perdida y cerramos limpio.
+                runOnUiThread {
+                    if (pendingFileCallback != null) {
+                        closeGame()
+                    } else {
+                        isRelaunching = true
+                        recreate()
+                    }
                 }
-            }
-        }
+            },
+            onLoadStarted = { gamepad.setLoading(true) },
+            onLoadFinished = { gamepad.setLoading(false) }
+        )
         client.documentStartActive = PatchWebViewClient.installDocumentStartScript(webView, this)
         webView.webViewClient = client
 

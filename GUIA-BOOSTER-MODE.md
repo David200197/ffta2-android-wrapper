@@ -1,10 +1,16 @@
-# BOOSTER MODE v4.4 — Guía de integración
+# BOOSTER MODE + MANDO v4.5 — Guía de integración
 
 Añade a tu wrapper el equivalente legal del **Game Booster de Samsung**: el
 **Modo Prioridad** (silencia llamadas y notificaciones, excepto alarmas),
 un **botón ⚡** en el menú radial del mando y un **panel de estado** con
 temperatura, batería, memoria y modo de juego — como el panel azul de tu
 captura.
+
+La **v4.5** añade además los ajustes de botones pedidos: **ALT** en el menú
+radial y en el mando virtual, ⏎/⚡ un poco más pequeños, **?** un poco más
+grande, y la burbuja se convierte en **spinner** cuando el juego está
+cargando un enlace (cerrando el acceso rápido o el mando si estaban
+abiertos).
 
 ```
    ┌────────────────────────────────┐
@@ -24,13 +30,14 @@ captura.
 
 ---
 
-## 1. Qué se entrega (4 archivos)
+## 1. Qué se entrega (5 archivos)
 
 | Archivo | Estado | Destino en tu proyecto |
 |---|---|---|
 | `BoosterMode.kt` | **NUEVO** | `android-app/app/src/main/java/com/ffta2/wrapper/` |
 | `GamepadOverlay.kt` | Modificado (completo) | `android-app/app/src/main/java/com/ffta2/wrapper/` |
 | `MainActivity.kt` | Modificado (completo) | `android-app/app/src/main/java/com/ffta2/wrapper/` |
+| `PatchWebViewClient.kt` | Modificado (completo) | `android-app/app/src/main/java/com/ffta2/wrapper/` |
 | `AndroidManifest.xml` | Modificado (completo) | `android-app/app/src/main/` |
 
 La carpeta `android-app/` de este paquete ya tiene la estructura idéntica a
@@ -40,7 +47,12 @@ generaste el context.zip, aplica los cambios a mano con las listas de
 abajo).
 
 **No hay dependencias nuevas** (todo es framework Android) ni cambios en
-`build.gradle`, `patch.js`, `OptimalMode.kt` ni `PatchWebViewClient.kt`.
+`build.gradle`, `patch.js` ni `OptimalMode.kt`.
+
+> Si ya aplicaste la **v4.4** (Booster solo): `BoosterMode.kt` y
+> `AndroidManifest.xml` no cambiaron; los cambios nuevos de la v4.5 son
+> SOLO los de la sección **2b** (en `GamepadOverlay.kt`,
+> `MainActivity.kt` y `PatchWebViewClient.kt`).
 
 ---
 
@@ -57,7 +69,7 @@ Es un permiso **especial**: no sale diálogo al instalar. El usuario lo
 concede una vez en *Ajustes → Apps → Acceso especial → No molestar*
 (la app lo guía, ver flujo abajo).
 
-### MainActivity.kt (5 cambios)
+### MainActivity.kt (v4.4: 5 cambios)
 1. Import nuevo: `android.app.AlertDialog`.
 2. Propiedad nueva `awaitingDndPermission` + **excepción en `onStop()`**
    para no cerrar el juego al ir a Ajustes (igual que el selector de ROM):
@@ -72,10 +84,53 @@ concede una vez en *Ajustes → Apps → Acceso especial → No molestar*
    — devuelve el DND del usuario a su estado original al cerrar de verdad
    (en el `recreate()` por renderer muerto NO se toca).
 
-### GamepadOverlay.kt
+### 2b. Ajustes v4.5 (botones + spinner)
+
+Sobre la v4.4, tres archivos cambian:
+
+**GamepadOverlay.kt**
+- Menú radial: de 7 a **8 botones** (45° entre ellos). Orden: ESC, ATK, ⏎,
+  **ALT** (nuevo), mando, ⚡, ?, ✕. ALT envía la tecla **Alt izquierda**
+  (`KEYCODE_ALT_LEFT`, scanCode 56) y se puede mantener pulsada como el
+  resto de teclas.
+- Mando virtual: arriba a la izquierda ahora hay **ESC | ALT** (una celda
+  al lado de la otra).
+- Tamaños (menú radial): ⏎ reducido a 0.66·r y ⚡ a 0.62·r (antes 0.85 en
+  ambos, sobresalían), **?** agrandado a 0.85·r (antes 0.72).
+- Nueva API pública `setLoading(loading: Boolean)`: mientras dura la carga
+  de una página, la burbuja sustituye su punto central por un **arco
+  giratorio** (spinner) y se cierra cualquier modo abierto (radial, mando,
+  ayuda o panel ⚡). Al terminar, la burbuja vuelve a ser el puntero.
+- La ayuda (?) documenta ALT y el spinner.
+
+**MainActivity.kt** — el cliente se construye ahora con 2 callbacks más:
+
+```kotlin
+val client = PatchWebViewClient(
+    this,
+    onRenderProcessGone = { /* igual que antes */ },
+    onLoadStarted = { gamepad.setLoading(true) },
+    onLoadFinished = { gamepad.setLoading(false) }
+)
+```
+
+**PatchWebViewClient.kt** — 2 parámetros opcionales nuevos (con valor por
+defecto: no rompen nada si no se pasan), un `onPageStarted` nuevo y un
+aviso al inicio de `onPageFinished`:
+
+```kotlin
+private val onLoadStarted: () -> Unit = {},
+private val onLoadFinished: () -> Unit = {}
+```
+
+> Nota: la navegación interna de ffta2.dev (SPA, cambia de pantalla sin
+> recargar) NO activa el spinner: solo las cargas reales de página
+> (arranque, reload, enlaces externos tipo login de Discord).
+
+### GamepadOverlay.kt (v4.4)
 - Constructor con 3er parámetro opcional `onOpenDndSettings` (la Activity
   lo pasa para abrir Ajustes sin cerrar el juego).
-- Menú radial: ahora **7 botones** (⃰51.43°). Nuevo botón **⚡ BOOSTER**:
+- Menú radial: **⚡ BOOSTER** (en v4.5 son 8 botones, ver 2b):
   - iluminado azul = Modo Prioridad activo;
   - punto ámbar = falta el permiso "No molestar".
 - Nueva vista `BoosterPanel` (el panel de la captura de arriba) con botón
@@ -113,6 +168,9 @@ Objeto singleton con toda la lógica:
    notificaciones vuelven tal y como estaban.
 4. La **media del juego** (audio) NO se ve afectada por el DND; las
    **alarmas también suenan** — igual que en Samsung.
+5. **Cargando un enlace** (v4.5): la burbuja se vuelve un spinner y, si
+   tenías abierto el acceso rápido o el mando, se cierran solos; al
+   terminar la carga vuelve el puntero normal.
 
 > **Variantes del filtro**: por defecto uso
 > `INTERRUPTION_FILTER_ALARMS` ("solo alarmas", el más fiel a Samsung).
@@ -170,6 +228,15 @@ dev.bat run
 6. Prueba de robustez: con el booster activo, fuerza la muerte del
    proceso desde Android Studio (terminate app) y reabre el juego →
    el arranque siguiente repara el DND huérfano.
+7. **ALT (v4.5)**: doble toque en la burbuja → menú radial → 8 botones
+   con ALT entre ⏎ y el mando. En el mando virtual, ESC y ALT están
+   juntos arriba a la izquierda.
+8. **Tamaños (v4.5)**: ⏎ y ⚡ ahora más discretos y **?** más grande —
+   compáralos con la captura anterior.
+9. **Spinner (v4.5)**: abre el mando (o el radial) y fuerza una carga
+   real de página — p. ej. abre un enlace externo (login de Discord) o
+   cierra y reabre la app: el modo se cierra solo y la burbuja gira
+   mientras carga. Al terminar, la burbuja vuelve a su punto normal.
 
 **Troubleshooting**
 
@@ -180,13 +247,16 @@ dev.bat run
 | Quiero re-preguntar el permiso | `dev.bat clear` (borra prefs) o desinstalar/reinstalar. |
 | El DND no se restaura al salir | Mira `adb shell dumpsys notification | findstr /i zen`: si el usuario cambió el DND a mano durante la partida, el booster lo respeta (es a propósito). |
 | Panel muy grande/pequeño en tu móvil | `BoosterPanel.onSizeChanged` usa `dp(320f)` ancho y `dp(196f)` alto máximos: ajusta esos dos valores. |
+| El spinner no sale al moverte dentro del juego | Es normal: ffta2.dev es una SPA (navega sin recargar). El spinner solo aparece en cargas reales de página (arranque, reload, enlaces externos). |
+| ⏎/⚡ siguen pareciéndome grandes/pequeños | `drawEnterIcon` (0.66·r) y `drawBoltIcon` (0.62·r) en `GamepadOverlay.kt`: sube o baja esos valores. El "?" está en `drawLabel` (0.85·r). |
 
 ---
 
 ## 6. Rollback
 
-Devolver los 3 archivos originales (`MainActivity.kt`, `GamepadOverlay.kt`,
-`AndroidManifest.xml`) y borrar `BoosterMode.kt`. La línea del permiso
+Devolver los 4 archivos originales (`MainActivity.kt`,
+`GamepadOverlay.kt`, `PatchWebViewClient.kt`, `AndroidManifest.xml`) y
+borrar `BoosterMode.kt`. La línea del permiso
 `ACCESS_NOTIFICATION_POLICY` es inocua aunque se quede, pero por limpieza
 quítala. Las preferencias "booster" desaparecen con `dev.bat clear`.
 
@@ -210,3 +280,12 @@ quítala. Las preferencias "booster" desaparecen con `dev.bat clear`.
 - **Coste en FPS: cero.** El panel solo refresca (y sondea batería/RAM,
   ~1 ms) cuando está abierto, 1 vez por segundo. Cerrado, no hay hilos,
   timers ni listeners vivos.
+- **Spinner (v4.5): sin hilos ni timers.** El arco gira con
+  `postInvalidateOnAnimation()` (solo mientras la burbuja está en
+  pantalla y cargando) y se detiene solo al terminar la carga. La señal
+  viene de `onPageStarted/onPageFinished` del WebView, así que no hay
+  sondeo.
+- **El spinner nunca se queda pillado**: si la Activity se recrea
+  (renderer muerto durante una carga), la burbuja nueva arranca en modo
+  puntero normal, y el `onPageFinished` del WebView nuevo (si volviera a
+  cargar) siempre deja el spinner en false.
