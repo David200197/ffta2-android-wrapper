@@ -54,6 +54,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         setupWindow()
+        OptimalMode.apply(this)
 
         // NOTA (v4.3.2): Safe Browsing se desactiva via Manifest (ver
         // AndroidManifest.xml: meta-data "android.webkit.WebView.EnableSafeBrowsing").
