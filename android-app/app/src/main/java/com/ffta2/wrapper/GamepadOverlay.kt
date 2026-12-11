@@ -56,6 +56,9 @@ class GamepadOverlay(
         private const val RADIAL_STEP = 360f / 8f
 
         private const val PREFS = "gamepad"
+
+        // Doble-tap latch de ALT
+        private const val ALT_DOUBLE_TAP_MS = 350L
     }
 
     // ======================================================================
@@ -113,6 +116,14 @@ class GamepadOverlay(
     private val downTimes = HashMap<Key, Long>()
     private val repeaters = HashMap<Key, Runnable>()
 
+    // ---- Doble-tap para enganchar ALT ----
+    // 1er tap: DOWN + UP normal.
+    // 2º tap dentro de ALT_DOUBLE_TAP_MS: enviamos DOWN y NO enviamos UP →
+    // queda "mantenida" hasta que el jugador vuelva a tocar ALT (1 tap suelta).
+    private var altLatched = false
+    private var altThisPressIsDoubleTap = false
+    private var altLastReleaseTime = 0L
+
     private fun sendKey(k: Key, action: Int, repeatCount: Int) {
         val now = SystemClock.uptimeMillis()
         val down = downTimes[k] ?: now
@@ -140,6 +151,7 @@ class GamepadOverlay(
     """.trimIndent()
 
     private fun pressKey(k: Key, haptic: Boolean = true) {
+        if (k === kAlt) { pressAlt(haptic); return }
         if (haptic) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (k.jsEventKey != null) {
             webView.evaluateJavascript(jsKeyboardEvent("keydown", k.jsEventKey, k.keyCode), null)
@@ -163,6 +175,7 @@ class GamepadOverlay(
     }
 
     private fun releaseKey(k: Key) {
+        if (k === kAlt) { releaseAlt(); return }
         if (k.jsEventKey != null) {
             webView.evaluateJavascript(jsKeyboardEvent("keyup", k.jsEventKey, k.keyCode), null)
             return
@@ -170,6 +183,72 @@ class GamepadOverlay(
         repeaters.remove(k)?.let { removeCallbacks(it) }
         sendKey(k, KeyEvent.ACTION_UP, 0)
         downTimes.remove(k)
+    }
+
+    // ---- ALT: doble-tap latch ----
+
+    private fun pressAlt(haptic: Boolean = true) {
+        if (haptic) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        // Ya enganchada: no volver a enviar DOWN (evita duplicado). El
+        // siguiente releaseAlt() con altLatched=true la suelta.
+        if (altLatched) return
+        // Defensivo: si por alguna razón ya está en downTimes, no duplicar.
+        if (kAlt in downTimes) return
+        val now = SystemClock.uptimeMillis()
+        altThisPressIsDoubleTap = (now - altLastReleaseTime) < ALT_DOUBLE_TAP_MS
+        webView.requestFocus()
+        downTimes[kAlt] = now
+        sendKey(kAlt, KeyEvent.ACTION_DOWN, 0)
+        refreshAltVisual()
+    }
+
+    private fun releaseAlt() {
+        // 1) Estaba enganchada → este tap la suelta.
+        if (altLatched) {
+            altLatched = false
+            altThisPressIsDoubleTap = false
+            altLastReleaseTime = 0L
+            if (kAlt in downTimes) {
+                sendKey(kAlt, KeyEvent.ACTION_UP, 0)
+                downTimes.remove(kAlt)
+            }
+            refreshAltVisual()
+            return
+        }
+        // 2) 2º tap seguido → enganchar (NO enviamos UP).
+        if (altThisPressIsDoubleTap) {
+            altLatched = true
+            altThisPressIsDoubleTap = false
+            altLastReleaseTime = 0L
+            refreshAltVisual()
+            return
+        }
+        // 3) Tap normal: DOWN ya lo mandó pressAlt, ahora el UP.
+        if (kAlt in downTimes) {
+            sendKey(kAlt, KeyEvent.ACTION_UP, 0)
+            downTimes.remove(kAlt)
+            altLastReleaseTime = SystemClock.uptimeMillis()
+        }
+        altThisPressIsDoubleTap = false
+        refreshAltVisual()
+    }
+
+    /** Fuerza la liberación sin enganchar (para cancelAll / releaseAll / mode switches). */
+    private fun forceReleaseAlt() {
+        val wasLatched = altLatched
+        altLatched = false
+        altThisPressIsDoubleTap = false
+        altLastReleaseTime = 0L
+        if (kAlt in downTimes) {
+            sendKey(kAlt, KeyEvent.ACTION_UP, 0)
+            downTimes.remove(kAlt)
+        }
+        if (wasLatched || wasLatched) refreshAltVisual()
+    }
+
+    private fun refreshAltVisual() {
+        escPad.invalidate()
+        radialMenu.invalidate()
     }
 
     // ======================================================================
@@ -445,6 +524,8 @@ class GamepadOverlay(
     }
 
     fun releaseAll() {
+        // Suelta ALT latcheada primero (idempotente con lo que sigue)
+        forceReleaseAlt()
         leftPad.cancelAll()
         rightPad.cancelAll()
         escPad.cancelAll()
@@ -710,7 +791,9 @@ class GamepadOverlay(
 
             for (btn in buttons) {
                 val (bx, by) = btnCenter(btn)
-                val pressed = pointerButtons.values.any { it === btn }
+                // ALT latcheada también se muestra como "pressed".
+                val latchedAlt = btn.act == Act.ALT && altLatched
+                val pressed = pointerButtons.values.any { it === btn } || latchedAlt
                 val lit = btn.act == Act.BOOSTER && boosterActive
                 c.drawCircle(bx, by, buttonRadius, if (pressed || lit) btnFillOn else btnFill)
                 c.drawCircle(bx, by, buttonRadius, btnRing)
@@ -970,6 +1053,8 @@ class GamepadOverlay(
                 joyPointerId = -1
             }
             joyDx = 0f; joyDy = 0f
+            // Defensivo: si ALT quedó latcheada (sin dedo encima), soltarla.
+            if (altLatched) forceReleaseAlt()
             invalidate()
         }
 
@@ -1362,7 +1447,9 @@ ESC
   Press the Escape key.
 
 ALT
-  Press the Alt key.
+  Tap: press Alt.
+  Double-tap: keep it held (latched).
+  Tap again: release it.
 
 ATK
   Press the attack key (1).
@@ -1539,7 +1626,8 @@ X (close)
         override fun onDraw(c: Canvas) {
             val pressed = active.values.toSet()
             for (cell in cells) {
-                val on = cell in pressed
+                // ALT latcheada se dibuja como "pressed" aunque no haya dedo.
+                val on = cell in pressed || (cell.key === kAlt && altLatched)
                 c.drawRoundRect(cell.rect, radius, radius, if (on) fillOn else fill)
                 c.drawRoundRect(cell.rect, radius, radius, stroke)
 
@@ -1568,15 +1656,19 @@ X (close)
             invalidate()
         }
 
-        private fun drop(id: Int) {
-            active.remove(id)?.let {
-                releaseKey(it.key)
+        private fun drop(id: Int, force: Boolean = false) {
+            active.remove(id)?.let { cell ->
+                if (force && cell.key === kAlt) {
+                    forceReleaseAlt()
+                } else {
+                    releaseKey(cell.key)
+                }
                 invalidate()
             }
         }
 
         fun cancelAll() {
-            active.keys.toList().forEach { drop(it) }
+            active.keys.toList().forEach { drop(it, force = true) }
             slideIds.clear()
         }
 
