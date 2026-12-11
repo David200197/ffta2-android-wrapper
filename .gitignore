@@ -1,6 +1,7 @@
 apk/
 **/node_modules/
 # mkctx - generated context
+android-app/app/src/main/assets/patch.min.js
 mkctx/
 screenshot/
 web-sandbox/.profile/
