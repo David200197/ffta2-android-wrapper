@@ -46,6 +46,32 @@
 //   RENDER_SCALE = 1 -> apagado. (Reemplaza el enfoque de reducir el viewport a
 //   1280, que descolocaba el layout fijo de 1920 del juego.)
 //
+// -----------------------------------------------------------------------------
+// v4.4.0 — READ_FREQUENTLY_2D 'auto' (ingenieria inversa del bundle de
+//   ffta2.dev, ver informe-READ_FREQUENTLY_2D.md):
+//   - El juego crea ~80 canvas 2D. Los que se ven en pantalla (#view 2D,
+//     #import-dust, backdrop animado) componen a 60fps: en GPU van fluidos.
+//     El resto (sprites decodificados, mapa, zonas, rutas, efectos) son
+//     OFFSCREEN: se dibujan una vez, se guardan en caches del juego y se leen
+//     con getImageData (hit-tests, zonas, salidas). Con GPU acelerada cada uno
+//     cuesta una textura GPU propia (doble residencia con su copia en atlas
+//     WebGL) y cada lectura es un readback GPU->CPU con flush: por eso con
+//     false "empieza muy bien y luego se pone lento con picos" (fuga de
+//     memoria GPU medida: gfx 300->1300MB en combate, y keepUsedPictures()
+//     solo libera atlas al TERMINAR la batalla).
+//   - 'auto' (nuevo, recomendado): canvas 2D OFFSCREEN (sin parentNode al
+//     hacer getContext) -> willReadFrequently:true (CPU: sin textura GPU, sin
+//     readbacks; la cachas viven en RAM como con true). Canvas EN PANTALLA
+//     (con parentNode: #view, dust, backdrop) -> GPU original (composicion
+//     fluida como con false). Red de seguridad TWIN: si un canvas GPU recibe
+//     getImageData, se sirve desde una copia CPU cacheada (se invalida sola
+//     si el canvas vuelve a dibujarse o cambia width/height). Nunca peor
+//     que un readback directo.
+//   - true (4.3.2) y false (original) siguen disponibles para A/B.
+//   - Telemetria: window.__ffta2Patch.readFreq = {cpu, gpu, reads, copies,
+//     recopies}. copies/recopies altos = canvas que muta y se lee (candidato
+//     a revision del modo).
+//
 // Los logs se ven en:
 //   - chrome://inspect  (con el movil por USB, WebView debugging activo)
 //   - adb logcat -s chromium:I   (o "dev.bat logs-all chromium")
@@ -53,7 +79,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.3.2';
+  const VERSION = '4.4.0';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -141,12 +167,25 @@
     // DESACTIVADO (4.3.1): con 2/3 el mapa se agranda mucho y el juego es injugable.
     // El juego usa canvas.width/height para su propia escala/camara.
     RENDER_SCALE: 1,
-    // EXPERIMENTO (4.3.2): fuerza willReadFrequently:true en getContext('2d').
-    // Chrome avisa de que el juego hace muchos getImageData (readbacks desde
-    // GPU, lentos). Con true esos canvas 2D pasan a CPU: sin readback GPU->CPU y
-    // sin textura GPU propia. Prueba: pon true y compara FPS y 'gfx'. Si el
-    // juego dibuja esos canvas hacia WebGL con frecuencia, puede ir peor.
-    READ_FREQUENTLY_2D: true,
+    // (v4.4) Como tratar willReadFrequently en los contextos 2D del juego:
+    //   'auto' (RECOMENDADO): canvas 2D offscreen (decodificados de ROM,
+    //          zonas, rutas, efectos: los que el juego LEE con getImageData y
+    //          acumula en caches) -> willReadFrequently:true (CPU). Sus bytes
+    //          van a RAM (gfx se queda plano, como con true) y sus lecturas
+    //          son memcpy (sin readbacks GPU->CPU). Los canvas EN PANTALLA
+    //          (el #view 2D "flat", #import-dust, backdrop: animados a
+    //          60fps) se quedan acelerados por GPU: composicion fluida igual
+    //          que con false. Red de seguridad: si aun asi un canvas GPU
+    //          recibe getImageData, se sirve desde una copia CPU cacheada
+    //          ("twin") que se invalida sola cuando el canvas vuelve a
+    //          dibujarse o cambia width/height. Telemetria en
+    //          window.__ffta2Patch.readFreq.
+    //   true  (v4.3.2): TODOS a CPU. Estable, pero la composicion del #view y
+    //          el upload del frame corren en CPU -> pierde fluididez.
+    //   false : sin tocar (GPU en todo). Mas fluido al principio; con el
+    //          tiempo: readbacks con flush (picos) y residencia GPU doble de
+    //          las caches de canvas (fuga gfx medida en combate).
+    READ_FREQUENTLY_2D: 'auto',
     // Solo se escalan canvas cuyo ancho logico sea >= este valor (los pequenos
     // -minimapa, iconos- se dejan intactos).
     RENDER_MIN_W: 1000,
@@ -303,19 +342,147 @@
     }
   }
 
-  // ===== 0d) READ_FREQUENTLY_2D (experimento, 4.3.2) ========================
-  if (CONFIG.READ_FREQUENTLY_2D && window.HTMLCanvasElement) {
+  // ===== 0d) READ_FREQUENTLY_2D (v4.4: 'auto' | true | false) ===============
+  // Ingenieria inversa del bundle (ver informe-READ_FREQUENTLY_2D.md):
+  //  - ~80 getContext('2d') en el juego; SOLO 2 pasan willReadFrequently:true
+  //    por si mismos (el parser de color 1x1 y el medidor de texto).
+  //  - Los canvas ANIMADOS EN PANTALLA (el #view 2D "flat" que compone
+  //    zonas/fades/fx/textos cada frame entre los 6 canvas WebGL; el
+  //    #import-dust; el backdrop animado) SIEMPRE tienen parentNode al hacer
+  //    getContext (vienen del HTML o se montan en el DOM justo antes).
+  //  - Los canvas de CACHE (sprites decodificados de la ROM, mapa, zonas,
+  //    rutas, retratos, texturas de efectos, scratch/edge de los hechizos)
+  //    NUNCA tienen parentNode: nacen con createElement, se rellenan una vez
+  //    y viven en Maps del juego; algunos se leen con getImageData (hit-tests
+  //    de flechas de orientacion, zonas, salidas, hojas de sprites).
+  //  - El cache de atlas WebGL (Ec) solo borra texturas en el release del
+  //    stage (fin de batalla): durante el combate cada sprite nuevo suma
+  //    w*h*4 en textura GL + w*h*4 de textura de canvas 2D si va acelerado.
+  // Modos:
+  //  false  -> no tocar (GPU total: fluido al inicio, degrada + picos).
+  //  true   -> todo a CPU (estable, menos fluido).
+  //  'auto' -> offscreen (sin parentNode) a CPU; en pantalla (con parentNode)
+  //            a GPU; + "twin" para lecturas sobre canvas GPU.
+  const RF_MODE = CONFIG.READ_FREQUENTLY_2D;
+  const RF = { mode: String(RF_MODE), cpu: 0, gpu: 0, reads: 0, copies: 0, recopies: 0 };
+  if (RF_MODE !== false && window.HTMLCanvasElement && window.CanvasRenderingContext2D) {
     try {
       const gc2 = HTMLCanvasElement.prototype.getContext;
-      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
-        if (type === '2d') {
-          attrs = (attrs && typeof attrs === 'object') ? Object.assign({}, attrs) : {};
-          if (attrs.willReadFrequently === undefined) attrs.willReadFrequently = true;
-          return gc2.call(this, type, attrs);
+      const seen2d = new WeakSet();   // canvas ya clasificados (getContext se repite por frame)
+      const twinOf = new WeakMap();   // ctx 2D GPU -> estado del twin
+      const twinByCanvas = new WeakMap(); // canvas GPU -> estado del twin (para width/height)
+      // Operaciones que "sucian" un canvas: si ocurren tras copiar el twin,
+      // la proxima lectura re-copia. Si alguna no se puede envolver, el twin
+      // para ese contexto se desactiva (lectura directa: correcta aunque lenta).
+      const DIRTY_OPS = ['putImageData', 'drawImage', 'clearRect', 'fillRect',
+                         'strokeRect', 'fill', 'stroke', 'fillText', 'strokeText'];
+
+      // Copia CPU de un canvas GPU (se hace pocas veces: 1 por canvas estatico).
+      function makeTwin(st) {
+        const c = st.canvas;
+        const twin = document.createElement('canvas');
+        twin.width = c.width; twin.height = c.height;
+        const tctx = twin.getContext('2d', { willReadFrequently: true });
+        tctx.drawImage(c, 0, 0);          // un unico readback implicito, amortizado
+        st.twin = twin; st.tctx = tctx;
+        st.copies++; RF.copies++;
+        if (st.copies > 1) RF.recopies++;
+        if (st.copies === 6 || (st.copies > 6 && st.copies % 25 === 0)) {
+          warn('READ_FREQUENTLY_2D: canvas ' + c.width + 'x' + c.height +
+               ' copiado ' + st.copies + ' veces (muta y se lee): revisar modo');
         }
-        return gc2.apply(this, arguments);
+      }
+
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        if (type !== '2d' || seen2d.has(this)) return gc2.apply(this, arguments);
+        seen2d.add(this);
+        attrs = (attrs && typeof attrs === 'object') ? Object.assign({}, attrs) : {};
+        let cpu;
+        if (attrs.willReadFrequently !== undefined) {
+          cpu = !!attrs.willReadFrequently;   // decision explicita del juego: respetarla
+        } else if (RF_MODE === true) {
+          cpu = true;
+        } else {
+          cpu = !this.parentElement;          // 'auto': offscreen -> CPU, en DOM -> GPU
+          attrs.willReadFrequently = cpu;
+        }
+        cpu ? RF.cpu++ : RF.gpu++;
+        const ctx = gc2.call(this, type, attrs);
+        // 'auto' + GPU: registrar twin por si el juego lee este canvas.
+        if (ctx && !cpu && RF_MODE === 'auto') {
+          const st = { canvas: this, twin: null, tctx: null, copies: 0, dead: false };
+          twinOf.set(ctx, st);
+          twinByCanvas.set(this, st);
+          for (const m of DIRTY_OPS) {
+            try {
+              const orig = ctx[m];
+              Object.defineProperty(ctx, m, {
+                value: function (...a) { st.twin = null; return orig.apply(this, a); },
+                writable: true, configurable: true, enumerable: false,
+              });
+            } catch (e) {
+              st.dead = true;               // sin envoltura no podemos invalidar:
+              twinOf.delete(ctx);           // lecturas directas (correctas)
+              break;
+            }
+          }
+        }
+        return ctx;
       };
-      log('READ_FREQUENTLY_2D: getContext("2d") fuerza willReadFrequently:true');
+
+      // Lecturas: en 'auto', un ctx GPU se sirve desde su copia CPU (twin).
+      const dGID = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'getImageData');
+      CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+        const st = (RF_MODE === 'auto') ? twinOf.get(this) : null;
+        if (!st) return dGID.value.call(this, x, y, w, h);  // ctx CPU o del juego
+        RF.reads++;
+        const c = st.canvas;
+        if (!st.twin || st.twin.width !== c.width || st.twin.height !== c.height) makeTwin(st);
+        return dGID.value.call(st.tctx, x, y, w, h);
+      };
+
+      // Reset por width/height: asignar canvas.width (AUN CON EL MISMO VALOR)
+      // borra el bitmap SIN pasar por ninguna op de dibujo => el twin quedaria
+      // obsoleto. Se invalida aqui, encadenando sobre el descriptor vigente
+      // (nativo, o del RENDER_SCALE si algun dia se activa: 0c corre antes y
+      // este wrap captura SU setter). Nota: con RENDER_SCALE activo, un
+      // canvas.setAttribute('width') no pasa por aqui (raro en el juego: los
+      // canvas de markup son estaticos).
+      if (RF_MODE === 'auto') {
+        try {
+          const dW2 = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'width');
+          const dH2 = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'height');
+          if (dW2 && dW2.get && dW2.set && dH2 && dH2.get && dH2.set) {
+            Object.defineProperty(HTMLCanvasElement.prototype, 'width', {
+              get() { return dW2.get.call(this); },
+              set(v) {
+                const s = twinByCanvas.get(this);
+                if (s) s.twin = null;
+                return dW2.set.call(this, v);
+              },
+              configurable: true, enumerable: true,
+            });
+            Object.defineProperty(HTMLCanvasElement.prototype, 'height', {
+              get() { return dH2.get.call(this); },
+              set(v) {
+                const s = twinByCanvas.get(this);
+                if (s) s.twin = null;
+                return dH2.set.call(this, v);
+              },
+              configurable: true, enumerable: true,
+            });
+          } else {
+            warn('READ_FREQUENTLY_2D: sin descriptores width/height; twin solo se invalida por ops de dibujo');
+          }
+        } catch (e) {
+          warn('ERROR envolviendo width/height (invalidacion de twin):', e);
+        }
+      }
+
+      window.__ffta2Patch.readFreq = RF;
+      log('READ_FREQUENTLY_2D: modo ' + RF.mode +
+          (RF_MODE === 'auto' ? ' (offscreen->CPU, en pantalla->GPU + twin de lecturas)'
+           : RF_MODE === true ? ' (todos los 2D a CPU)' : ''));
     } catch (e) {
       warn('ERROR instalando READ_FREQUENTLY_2D:', e);
     }
@@ -622,6 +789,10 @@
         '| dpr visto por el juego:', window.devicePixelRatio);
     log('canvas:', canvasReport());
     checkCanvasDpr();
+    if (RF_MODE !== false) {
+      log('READ_FREQUENTLY_2D: ctx CPU=' + RF.cpu + ' GPU=' + RF.gpu +
+          ' | lecturas=' + RF.reads + ' copias=' + RF.copies + ' re-copias=' + RF.recopies);
+    }
     if (cssActive) {
       scanAllSheets();
       const st = cssStatus();
@@ -645,6 +816,9 @@
   [10000, 35000].forEach((ms) => setTimeout(() => {
     log('canvas(' + ms + 'ms):', canvasReport());
     checkCanvasDpr();
+    if (RF_MODE !== false && ms >= 35000) {
+      log('readFreq(' + ms + 'ms):', JSON.stringify(RF));
+    }
   }, ms));
 
   // ===== 3b) Medidor de FPS (para A/B de configuraciones) ===================
@@ -679,5 +853,6 @@
       ', dpr<=' + (CONFIG.MAX_DPR || 'real') +
       ', blends=' + (CONFIG.STRIP_BLENDS ? 'neutralizados' : 'originales') +
       (CONFIG.FRAME_CAP ? (', frameCap=' + CONFIG.FRAME_CAP + 'fps') : '') +
-      ', renderScale=' + (RS.on ? CONFIG.RENDER_SCALE.toFixed(3) : 'off'));
+      ', renderScale=' + (RS.on ? CONFIG.RENDER_SCALE.toFixed(3) : 'off') +
+      ', readFreq=' + RF.mode);
 })();
