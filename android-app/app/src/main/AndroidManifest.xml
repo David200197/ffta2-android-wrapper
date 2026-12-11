@@ -4,6 +4,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- BOOSTER MODE (v4.4): acceso "No molestar" para el Modo Prioridad
+         (silencia llamadas y notificaciones, excepto alarmas, mientras
+         juegas). Es un permiso ESPECIAL: no salta dialogo al instalar; el
+         usuario lo concede UNA vez en Ajustes -> Apps -> Acceso especial ->
+         No molestar (la app lo guia con un dialogo la primera vez y desde
+         el panel ⚡). -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
     <application
         android:appCategory="game"
         android:allowBackup="false"
@@ -18,7 +26,9 @@
              WebSettings.setSafeBrowsingEnabled(false), que exige API 27, pero
              sin guard de version y sin tocar Kotlin). Ahorra RAM/CPU del
              proceso de Chromium: el juego solo habla con ffta2.dev y Discord
-             (OAuth) y el usuario no navega, asi que la proteccion sobra. -->
+             (OAuth) y el usuario no navega, asi que la proteccion sobra.
+             Nota BOOSTER: android:appCategory="game" es lo que habilita la
+             Game Mode API (GameManager, Android 13+) — no tocar. -->
         <meta-data
             android:name="android.webkit.WebView.EnableSafeBrowsing"
             android:value="false" />

@@ -26,12 +26,17 @@ import android.widget.FrameLayout
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.sin
 
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class GamepadOverlay(
     context: Context,
-    private val webView: WebView
+    private val webView: WebView,
+    // Booster Mode: abrir Ajustes para el permiso "No molestar" PASANDO POR
+    // la Activity (marca "awaitingDndPermission" para que el onStop no cierre
+    // el juego). Si es null, se abre directo desde BoosterMode.
+    private val onOpenDndSettings: (() -> Unit)? = null
 ) : FrameLayout(context) {
 
     companion object {
@@ -46,6 +51,9 @@ class GamepadOverlay(
 
         private const val REPEAT_DELAY_MS = 450L
         private const val REPEAT_EVERY_MS = 45L
+
+        // 7 botones en el menú radial (paso = 360/7 ≈ 51.43°)
+        private const val RADIAL_STEP = 360f / 7f
 
         private const val PREFS = "gamepad"
     }
@@ -73,7 +81,7 @@ class GamepadOverlay(
         val rect = RectF()
     }
 
-    private enum class Act { ESC, ATK, ENTER, GAMEPAD, HELP, CLOSE }
+    private enum class Act { ESC, ATK, ENTER, GAMEPAD, HELP, CLOSE, BOOSTER }
     private class Btn(val act: Act, val label: String, val angleDeg: Float)
 
     private val kEsc = Key("Esc", KeyEvent.KEYCODE_ESCAPE, 1, jsEventKey = "Escape")
@@ -189,6 +197,7 @@ class GamepadOverlay(
     private val bubble = Bubble()
     private val radialMenu = RadialMenu()
     private val helpView = HelpView()
+    private val boosterPanel = BoosterPanel()
 
     private val controls: List<View> = listOf(leftPad, rightPad, escPad, closeBtn, modeSwitch)
 
@@ -200,6 +209,7 @@ class GamepadOverlay(
 
     private var isRadialOn = false
     private var isHelpOn = false
+    private var isBoosterOn = false
 
     private var insetL = 0
     private var insetR = 0
@@ -219,10 +229,12 @@ class GamepadOverlay(
         addView(bubble, LayoutParams(dp(BUBBLE_DP).toInt(), dp(BUBBLE_DP).toInt()))
         addView(radialMenu, full)
         addView(helpView, full)
+        addView(boosterPanel, full)
 
         controls.forEach { it.visibility = GONE }
         radialMenu.visibility = GONE
         helpView.visibility = GONE
+        boosterPanel.visibility = GONE
         applyMode()
         applyMargins()
     }
@@ -321,7 +333,7 @@ class GamepadOverlay(
                     if (!isGamepadOn) it.visibility = GONE
                 }.start()
             }
-            if (!isRadialOn && !isHelpOn) {
+            if (!isRadialOn && !isHelpOn && !isBoosterOn) {
                 bubble.visibility = VISIBLE
                 bubble.wake()
             }
@@ -346,7 +358,7 @@ class GamepadOverlay(
             radialMenu.animate().alpha(0f).setDuration(120).withEndAction {
                 if (!isRadialOn) radialMenu.visibility = GONE
             }.start()
-            if (!isGamepadOn && !isHelpOn) {
+            if (!isGamepadOn && !isHelpOn && !isBoosterOn) {
                 bubble.visibility = VISIBLE
                 bubble.wake()
             }
@@ -373,6 +385,35 @@ class GamepadOverlay(
         helpView.animate().alpha(0f).setDuration(150).withEndAction {
             if (!isHelpOn) helpView.visibility = GONE
         }.start()
+    }
+
+    // ---- Booster Mode (panel ⚡) ----
+
+    private fun openBoosterPanel() {
+        if (isBoosterOn) return
+        isBoosterOn = true
+        boosterPanel.onPanelOpened()
+        boosterPanel.visibility = VISIBLE
+        boosterPanel.alpha = 0f
+        boosterPanel.animate().alpha(1f).setDuration(160).start()
+    }
+
+    private fun hideBoosterPanel() {
+        if (!isBoosterOn) return
+        isBoosterOn = false
+        boosterPanel.animate().alpha(0f).setDuration(120).withEndAction {
+            if (!isBoosterOn) boosterPanel.visibility = GONE
+        }.start()
+        if (!isGamepadOn && !isRadialOn && !isHelpOn) {
+            bubble.visibility = VISIBLE
+            bubble.wake()
+        }
+    }
+
+    /** Vuelve de Ajustes (permiso DND concedido): refresca panel y menú al instante. */
+    fun onBoosterStateChanged() {
+        if (isBoosterOn) boosterPanel.refresh()
+        radialMenu.invalidate()
     }
 
     fun releaseAll() {
@@ -508,14 +549,17 @@ class GamepadOverlay(
         private val ringRadius = dp(112f)
         private val totalRadius = ringRadius + buttonRadius
 
-        // 6 botones a 60° desde arriba (sentido horario).
+        // 7 botones a ~51.43° desde arriba (sentido horario). El ⚡ (BOOSTER)
+        // abre el panel del Booster Mode; iluminado = Modo Prioridad activo;
+        // punto ámbar = falta el permiso "No molestar".
         private val buttons = listOf(
             Btn(Act.ESC,     "ESC",    -90f),
-            Btn(Act.ATK,     "ATK",    -90f + 60f),
-            Btn(Act.ENTER,   "\u21B5", -90f + 120f),
-            Btn(Act.GAMEPAD, "",       -90f + 180f),
-            Btn(Act.HELP,    "?",      -90f + 240f),
-            Btn(Act.CLOSE,   "\u2715", -90f + 300f)
+            Btn(Act.ATK,     "ATK",    -90f + 1 * RADIAL_STEP),
+            Btn(Act.ENTER,   "\u21B5", -90f + 2 * RADIAL_STEP),
+            Btn(Act.GAMEPAD, "",       -90f + 3 * RADIAL_STEP),
+            Btn(Act.BOOSTER, "",       -90f + 4 * RADIAL_STEP),
+            Btn(Act.HELP,    "?",      -90f + 5 * RADIAL_STEP),
+            Btn(Act.CLOSE,   "\u2715", -90f + 6 * RADIAL_STEP)
         )
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(85, 0, 0, 0) }
@@ -548,6 +592,7 @@ class GamepadOverlay(
         }
         private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
         private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 220, 235, 255) }
+        private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 255, 176, 32) }
 
         private var menuCx = 0f
         private var menuCy = 0f
@@ -596,14 +641,30 @@ class GamepadOverlay(
             c.drawCircle(cx, cy, totalRadius + dp(8f), bgPaint)
             drawCenterPad(c, cx, cy)
 
+            val boosterEnabled = BoosterMode.isEnabled(context)
+            val boosterActive = boosterEnabled && BoosterMode.isDndActive(context)
+
             for (btn in buttons) {
                 val (bx, by) = btnCenter(btn)
                 val pressed = pointerButtons.values.any { it === btn }
-                c.drawCircle(bx, by, buttonRadius, if (pressed) btnFillOn else btnFill)
+                val lit = btn.act == Act.BOOSTER && boosterActive
+                c.drawCircle(bx, by, buttonRadius, if (pressed || lit) btnFillOn else btnFill)
                 c.drawCircle(bx, by, buttonRadius, btnRing)
                 when (btn.act) {
                     Act.ENTER -> drawEnterIcon(c, bx, by, buttonRadius)
                     Act.GAMEPAD -> drawDpadIcon(c, bx, by, buttonRadius)
+                    Act.BOOSTER -> {
+                        drawBoltIcon(c, bx, by, buttonRadius)
+                        // Punto ámbar: el booster quiere silenciar pero falta
+                        // el permiso "No molestar" (ver panel ⚡).
+                        if (boosterEnabled && !BoosterMode.isDndGranted(context)) {
+                            c.drawCircle(
+                                bx + buttonRadius * 0.72f,
+                                by - buttonRadius * 0.72f,
+                                dp(5f), badgePaint
+                            )
+                        }
+                    }
                     else -> drawLabel(c, btn.label, bx, by, buttonRadius)
                 }
             }
@@ -727,6 +788,21 @@ class GamepadOverlay(
             c.drawCircle(cx, cy, t * 0.9f, iconFill)
         }
 
+        // Rayo del botón ⚡ (Booster Mode)
+        private fun drawBoltIcon(c: Canvas, cx: Float, cy: Float, r: Float) {
+            val s = r * 0.85f
+            val p = Path()
+            p.moveTo(cx - 0.10f * s, cy - 1.00f * s)
+            p.lineTo(cx - 0.75f * s, cy + 0.18f * s)
+            p.lineTo(cx - 0.10f * s, cy + 0.18f * s)
+            p.lineTo(cx - 0.28f * s, cy + 1.00f * s)
+            p.lineTo(cx + 0.75f * s, cy - 0.18f * s)
+            p.lineTo(cx + 0.10f * s, cy - 0.18f * s)
+            p.lineTo(cx + 0.28f * s, cy - 1.00f * s)
+            p.close()
+            c.drawPath(p, iconFill)
+        }
+
         // --- Botones / acciones ---
 
         private fun findButton(x: Float, y: Float): Btn? {
@@ -760,6 +836,12 @@ class GamepadOverlay(
                 Act.GAMEPAD -> openOldGamepad()
                 Act.HELP -> showHelp()
                 Act.CLOSE -> setRadialActive(false)
+                Act.BOOSTER -> {
+                    // Orden: primero marca el panel abierto (para que el
+                    // setRadialActive(false) no re-muestre la burbuja debajo).
+                    openBoosterPanel()
+                    setRadialActive(false)
+                }
                 else -> {}
             }
         }
@@ -876,7 +958,9 @@ class GamepadOverlay(
                     val btn = pointerButtons.remove(id)
                     if (btn != null) {
                         releaseBtn(btn)
-                        if (btn.act == Act.GAMEPAD || btn.act == Act.HELP || btn.act == Act.CLOSE) {
+                        if (btn.act == Act.GAMEPAD || btn.act == Act.HELP ||
+                            btn.act == Act.CLOSE || btn.act == Act.BOOSTER
+                        ) {
                             if (findButton(e.getX(i), e.getY(i)) === btn) triggerBtn(btn)
                         }
                         invalidate()
@@ -890,6 +974,281 @@ class GamepadOverlay(
                 }
             }
             return false
+        }
+    }
+
+    // ======================================================================
+    // Booster Mode — panel de estado (estilo Game Booster de Samsung)
+    // ======================================================================
+
+    private inner class BoosterPanel : View(context) {
+
+        private val card = RectF()
+        private val powerRect = RectF()
+        private val closeRect = RectF()
+
+        private var snap: BoosterMode.Snapshot = BoosterMode.snapshot(context)
+        private var lastSample = 0L
+
+        private val backdrop = Paint().apply { color = Color.argb(150, 0, 0, 0) }
+        private val cardBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(242, 14, 20, 36) }
+        private val cardRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1.5f)
+            color = Color.argb(200, 150, 185, 255)
+        }
+        private val dividerPaint = Paint().apply {
+            color = Color.argb(120, 150, 185, 255)
+            strokeWidth = dp(1f)
+        }
+        private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(255, 150, 200, 255)
+            textSize = dp(16f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        private val modeNamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dp(14f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        private val descPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(220, 200, 220, 255)
+            textSize = dp(10.5f)
+        }
+        private val statePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = dp(12f)
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.RIGHT
+        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(210, 200, 220, 255)
+            textSize = dp(12f)
+        }
+        private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dp(12f)
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.RIGHT
+        }
+        private val valueWarn = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(255, 255, 176, 32)
+            textSize = dp(12f)
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.RIGHT
+        }
+        private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(190, 170, 195, 230)
+            textSize = dp(10f)
+            textAlign = Paint.Align.CENTER
+        }
+        private val powerOn = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 64, 140, 255) }
+        private val powerOff = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(230, 70, 85, 115) }
+        private val powerGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2.5f)
+            color = Color.argb(180, 120, 180, 255)
+        }
+        private val powerIcon = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3f)
+            strokeCap = Paint.Cap.ROUND
+            color = Color.WHITE
+        }
+        private val closeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2f)
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(230, 200, 220, 255)
+        }
+        private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 255, 176, 32) }
+
+        private var downX = 0f
+        private var downY = 0f
+
+        fun onPanelOpened() {
+            refresh()
+        }
+
+        fun refresh() {
+            snap = BoosterMode.snapshot(context)
+            lastSample = SystemClock.elapsedRealtime()
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            val cw = min(w * 0.92f, dp(320f))
+            val ch = min(h * 0.94f, dp(196f))
+            card.set(
+                w / 2f - cw / 2f, h / 2f - ch / 2f,
+                w / 2f + cw / 2f, h / 2f + ch / 2f
+            )
+            // Botón power (círculo izquierdo de la fila de modo)
+            val pcx = card.left + dp(40f)
+            val pcy = card.top + dp(68f)
+            val pr = dp(26f)
+            powerRect.set(pcx - pr, pcy - pr, pcx + pr, pcy + pr)
+            // X (cerrar)
+            closeRect.set(card.right - dp(38f), card.top + dp(6f), card.right - dp(6f), card.top + dp(38f))
+        }
+
+        override fun onDraw(c: Canvas) {
+            // Refresco de datos ~1/s mientras el panel está visible
+            if (SystemClock.elapsedRealtime() - lastSample > 1000L) refresh()
+            if (visibility == VISIBLE) postInvalidateDelayed(1000L)
+
+            c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backdrop)
+
+            val cd = dp(10f)
+            c.drawRoundRect(card, cd, cd, cardBg)
+            c.drawRoundRect(card, cd, cd, cardRing)
+
+            // Título + X
+            c.drawText("BOOSTER MODE", card.left + dp(14f), card.top + dp(24f), titlePaint)
+            c.drawLine(
+                closeRect.centerX() - dp(5f), closeRect.centerY() - dp(5f),
+                closeRect.centerX() + dp(5f), closeRect.centerY() + dp(5f), closeStroke
+            )
+            c.drawLine(
+                closeRect.centerX() - dp(5f), closeRect.centerY() + dp(5f),
+                closeRect.centerX() + dp(5f), closeRect.centerY() - dp(5f), closeStroke
+            )
+            c.drawLine(card.left + dp(14f), card.top + dp(34f), card.right - dp(14f), card.top + dp(34f), dividerPaint)
+
+            // ---- Fila del modo: power button + textos + estado ----
+            val pcx = powerRect.centerX()
+            val pcy = powerRect.centerY()
+            val pr = (powerRect.width()) / 2f
+
+            val active = snap.enabled && snap.dndActive
+            c.drawCircle(pcx, pcy, pr * 0.78f, if (active) powerOn else powerOff)
+            if (active) c.drawCircle(pcx, pcy, pr * 0.95f, powerGlow)
+            drawPowerSymbol(c, pcx, pcy, pr * 0.40f)
+            if (snap.enabled && !snap.dndGranted) {
+                c.drawCircle(pcx + pr * 0.68f, pcy - pr * 0.68f, dp(5f), badgePaint)
+            }
+
+            c.drawText("Modo Prioridad", card.left + dp(76f), card.top + dp(60f), modeNamePaint)
+
+            val (stateText, stateColor) = when {
+                !snap.enabled -> "DESACTIVADO" to Color.argb(255, 150, 160, 180)
+                !snap.dndGranted -> "SIN PERMISO" to Color.argb(255, 255, 176, 32)
+                snap.dndActive -> "ACTIVADO" to Color.argb(255, 110, 205, 120)
+                else -> "DESACTIVADO" to Color.argb(255, 150, 160, 180)
+            }
+            statePaint.color = stateColor
+            c.drawText(stateText, card.right - dp(14f), card.top + dp(60f), statePaint)
+
+            c.drawText("Silencia llamadas y notificaciones", card.left + dp(76f), card.top + dp(76f), descPaint)
+            c.drawText("(excepto alarmas) mientras juegas", card.left + dp(76f), card.top + dp(89f), descPaint)
+
+            c.drawLine(card.left + dp(14f), card.top + dp(100f), card.right - dp(14f), card.top + dp(100f), dividerPaint)
+
+            // ---- Filas de estado ----
+            val rows: List<Pair<String, String>> = listOf(
+                "Temperatura" to tempValue(),
+                "Batería" to batteryValue(),
+                "Memoria" to ramValue(),
+                "Game Mode" to (snap.gameMode ?: "\u2014")
+            )
+            var y = card.top + dp(118f)
+            for ((label, value) in rows) {
+                c.drawText(label, card.left + dp(14f), y, labelPaint)
+                val vPaint = if (label == "Batería" && snap.powerSave) valueWarn else valuePaint
+                c.drawText(value, card.right - dp(14f), y, vPaint)
+                y += dp(18f)
+            }
+
+            val hint = if (snap.enabled && !snap.dndGranted) {
+                "Toca \u23FB para conceder el permiso \u201CNo molestar\u201D"
+            } else {
+                "Toca \u23FB para activar/desactivar \u00B7 toca fuera para cerrar"
+            }
+            c.drawText(hint, card.centerX(), card.bottom - dp(11f), hintPaint)
+        }
+
+        private fun drawPowerSymbol(c: Canvas, cx: Float, cy: Float, r: Float) {
+            val arc = RectF(cx - r, cy - r, cx + r, cy + r)
+            // Arco con hueco de 60° arriba (símbolo de power clásico)
+            c.drawArc(arc, 300f, 300f, false, powerIcon)
+            c.drawLine(cx, cy - r - dp(2f), cx, cy - r * 0.15f, powerIcon)
+        }
+
+        private fun tempValue(): String {
+            if (snap.battTempC < 0f) return "\u2014"
+            val label = when {
+                snap.battTempC < 38f -> "Buena"
+                snap.battTempC < 42f -> "Aceptable"
+                else -> "Alta"
+            }
+            return "$label \u00B7 %.1f \u00B0C".format(snap.battTempC)
+        }
+
+        private fun batteryValue(): String {
+            val pct = if (snap.battPct >= 0) "${snap.battPct}%" else "\u2014"
+            return if (snap.powerSave) {
+                "$pct \u00B7 Ahorro activo"
+            } else if (snap.charging) {
+                "$pct \u00B7 Cargando"
+            } else {
+                pct
+            }
+        }
+
+        private fun ramValue(): String {
+            if (snap.ramFreeMB <= 0) return "\u2014"
+            val gb = snap.ramFreeMB / 1024f
+            val free = if (gb >= 1f) {
+                "%.1f GB".format(gb)
+            } else {
+                "${snap.ramFreeMB} MB"
+            }
+            val label = when {
+                snap.ramFreePct >= 35 -> "Buena"
+                snap.ramFreePct >= 20 -> "Justa"
+                else -> "Baja"
+            }
+            return "$label \u00B7 $free libres"
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    downX = e.x
+                    downY = e.y
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val tap = hypot(e.x - downX, e.y - downY) < dp(14f)
+                    if (tap) {
+                        when {
+                            closeRect.contains(e.x, e.y) -> hideBoosterPanel()
+                            powerRect.contains(e.x, e.y) -> onPowerTap()
+                            !card.contains(e.x, e.y) -> hideBoosterPanel()
+                        }
+                    } else if (!card.contains(e.x, e.y)) {
+                        hideBoosterPanel()
+                    }
+                    return true
+                }
+            }
+            return true
+        }
+
+        private fun onPowerTap() {
+            if (BoosterMode.isDndGranted(context)) {
+                // Toggle normal: ON/OFF del booster completo
+                BoosterMode.setActive(context, !BoosterMode.isEnabled(context))
+            } else {
+                // Encendido sin permiso: guardar la preferencia y llevar a
+                // Ajustes (por la Activity, para no cerrar el juego al salir).
+                BoosterMode.setActive(context, true)
+                val opener = onOpenDndSettings
+                if (opener != null) opener() else BoosterMode.openDndSettings(context)
+            }
+            refresh()
         }
     }
 
@@ -939,7 +1298,13 @@ ENTER (enter symbol)
 GAMEPAD (d-pad icon)
   Open the classic gamepad overlay.
 
-?
+BOOSTER (bolt icon)
+  Open Booster Mode: priority mode
+  (silence calls and notifications,
+  except alarms), game mode and
+  device status.
+
+? (question mark)
   Show this help screen.
 
 X (close)

@@ -1,6 +1,7 @@
 package com.ffta2.wrapper
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
@@ -50,11 +51,22 @@ class MainActivity : Activity() {
     // misma y el orden real del recreate() da igual.
     private var isRelaunching = false
 
+    // true mientras el usuario esta en Ajustes concediendo el acceso
+    // "No molestar" (desde el panel ⚡ o el dialogo de primera vez): el onStop
+    // NO cierra el juego (misma excepcion que el selector de ROM). Al volver,
+    // onResume lo limpia y el Booster se activa si ya concedio el permiso.
+    private var awaitingDndPermission = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setupWindow()
         OptimalMode.apply(this)
+
+        // BOOSTER MODE (v4.4): Modo Prioridad (DND "solo alarmas") + Game Mode
+        // API. Idempotente: en el recreate() por renderer muerto detecta que
+        // sigue activo y no duplica nada. Respeta la preferencia del boton ⚡.
+        BoosterMode.apply(this)
 
         // NOTA (v4.3.2): Safe Browsing se desactiva via Manifest (ver
         // AndroidManifest.xml: meta-data "android.webkit.WebView.EnableSafeBrowsing").
@@ -73,7 +85,12 @@ class MainActivity : Activity() {
 
         // Mando virtual: se dibuja ENCIMA del WebView (burbuja flotante +
         // botones). Los toques que no caen sobre un boton pasan al juego.
-        gamepad = GamepadOverlay(this, webView)
+        // El lambda rutea "abrir Ajustes del permiso No molestar" por ESTA
+        // Activity (marca awaitingDndPermission para no cerrar el juego).
+        gamepad = GamepadOverlay(this, webView) {
+            awaitingDndPermission = true
+            BoosterMode.openDndSettings(this)
+        }
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -193,6 +210,38 @@ class MainActivity : Activity() {
 
         // Oculta las barras en cuanto el decorView este attachado.
         window.decorView.post { hideSystemBars() }
+
+        // BOOSTER (v4.4): primera vez (y solo esa), pedir el acceso
+        // "No molestar" para el Modo Prioridad. Google exige concederlo a
+        // mano en Ajustes; si el usuario dice "Ahora no", el permiso seguira
+        // accesible desde el panel ⚡ (boton power).
+        maybeShowDndDialog()
+    }
+
+    // ======================================================================
+    // BOOSTER MODE (v4.4) — dialogo de primera vez del permiso DND
+    // ======================================================================
+
+    private fun maybeShowDndDialog() {
+        if (!BoosterMode.shouldAskForPermission(this)) return
+        BoosterMode.markPermissionAsked(this)
+        AlertDialog.Builder(this)
+            .setTitle("Booster Mode")
+            .setMessage(
+                "El Booster Mode silencia llamadas y notificaciones " +
+                    "(excepto alarmas) mientras juegas, y muestra el estado del " +
+                    "dispositivo (temperatura, batería, memoria) desde el botón " +
+                    "\u26A1 del mando.\n\n" +
+                    "Para silenciar notificaciones, Android exige conceder a la app " +
+                    "el acceso \"No molestar\" una sola vez, a mano, en Ajustes.\n\n" +
+                    "¿Concederlo ahora?"
+            )
+            .setPositiveButton("Abrir Ajustes") { _, _ ->
+                awaitingDndPermission = true
+                BoosterMode.openDndSettings(this)
+            }
+            .setNegativeButton("Ahora no", null)
+            .show()
     }
 
     // Recibe el archivo elegido y se lo entrega al <input type="file"> del
@@ -228,6 +277,18 @@ class MainActivity : Activity() {
         // Reanuda el render/JS del WebView congelado en onPause(). Es un no-op
         // seguro si nunca se llego a pausar (primer arranque, Activity nueva).
         if (!webViewDead) webView.onResume()
+
+        // BOOSTER: al volver de Ajustes (o de cualquier pausa) re-evaluar.
+        // Si acaba de conceder el permiso "No molestar", el Modo Prioridad
+        // se activa solo. apply() es idempotente y respeta si el usuario
+        // apago el booster con ⚡.
+        if (awaitingDndPermission) {
+            awaitingDndPermission = false
+            BoosterMode.apply(this)
+            gamepad.onBoosterStateChanged()
+        } else {
+            BoosterMode.apply(this)
+        }
     }
 
     override fun onPause() {
@@ -241,7 +302,8 @@ class MainActivity : Activity() {
         // pero sigue siendo util para las pausas que NO cierran el juego:
         //   - el selector de ROM abierto encima (el juego queda congelado y no
         //     quema CPU mientras buscas tu .nds),
-        //   - el recreate() por renderer muerto.
+        //   - el recreate() por renderer muerto,
+        //   - estar en Ajustes concediendo el permiso del Booster (v4.4).
         if (!webViewDead) webView.onPause()
         super.onPause()
     }
@@ -264,12 +326,16 @@ class MainActivity : Activity() {
     //   - isFinishing: ya se esta cerrando (back / closeGame) -> onDestroy.
     //   - pendingFileCallback != null: el selector de ROM (.nds) abre otra
     //     Activity ENCIMA; al volver seguimos en la partida.
+    //   - awaitingDndPermission: el usuario esta en Ajustes concediendo el
+    //     acceso "No molestar" del Booster Mode (v4.4); al volver seguimos en
+    //     la partida.
     //   - isRelaunching: recreate() interno por render process muerto.
     // ======================================================================
     override fun onStop() {
         super.onStop()
         if (isFinishing) return
         if (pendingFileCallback != null) return
+        if (awaitingDndPermission) return
         if (isRelaunching) {
             isRelaunching = false
             return
@@ -286,6 +352,14 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // BOOSTER: cierre REAL de la app (isFinishing) -> restaurar el DND
+        // del usuario (su filtro de antes de jugar) y soltar el Game Mode.
+        // En el recreate() por renderer muerto (isFinishing == false) NO se
+        // toca: la partida sigue en la Activity nueva.
+        if (isFinishing) {
+            BoosterMode.restoreIfNeeded(this)
+        }
+
         // Si la app muere con un dialogo abierto, liberar el callback.
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
