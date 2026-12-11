@@ -28,26 +28,6 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 
-/**
- * Mando virtual dibujado 100% en Kotlin (Canvas), encima del WebView.
- *
- *  - Burbuja blanca flotante (estilo AssistiveTouch): se arrastra LIBREMENTE y
- *    se queda donde la sueltes. DOBLE TOQUE => abre el menu radial.
- *  - Menu radial (aparece donde estaba la burbuja):
- *      centro   : joystick de movimiento (8 direcciones, Classic/Modern)
- *      alrededor: ESC / ATK (1) / ENTER (enter) / DCLICK (raton der.) /
- *                 GAMEPAD (abre el mando clasico) / ? (ayuda) / X (volver)
- *  - Mando clasico (opcional, se abre desde el radial con el icono D-pad):
- *      izquierda : Q W E / A S D  (o flechas en modo Modern) + Esc
- *      derecha   : 1..9 + ENTER  (antes era R-Click)
- *      arriba-derecha : X => vuelve a la burbuja
- *  - Cada boton inyecta KeyEvents reales en el WebView. Multitouch por dedo.
- *    Todo toque que NO cae sobre un boton/joystick pasa al juego.
- *
- *  NOTA: la tecla ESC se despacha como KeyboardEvent sintetico en JS (no como
- *  KeyEvent nativo) para evitar que Android / WebView consuman el ESC y
- *  cierren la app. Asi el juego recibe un "ESC de teclado" normal.
- */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class GamepadOverlay(
     context: Context,
@@ -55,7 +35,6 @@ class GamepadOverlay(
 ) : FrameLayout(context) {
 
     companion object {
-        // ---- Ajustes de tamano / ergonomia (dp) ----
         private const val CELL_DP = 50f
         private const val GAP_DP = 6f
         private const val EDGE_DP = 28f
@@ -69,41 +48,10 @@ class GamepadOverlay(
         private const val REPEAT_EVERY_MS = 45L
 
         private const val PREFS = "gamepad"
-
-        private val JS_HOOK = """
-            (function(){
-              if (window.__ffta2Hook) return;
-              window.__ffta2Hook = 1;
-              window.__ffta2Ptr = [innerWidth / 2, innerHeight / 2];
-              var f = function(e){ window.__ffta2Ptr = [e.clientX, e.clientY]; };
-              addEventListener('pointerdown', f, true);
-              addEventListener('pointermove', f, true);
-            })();
-        """.trimIndent()
-
-        private val JS_RCLICK = """
-            (function(){
-              var p = window.__ffta2Ptr || [innerWidth / 2, innerHeight / 2];
-              var x = p[0], y = p[1];
-              var t = document.elementFromPoint(x, y) || document.body;
-              function fire(type, btn, btns){
-                var o = {bubbles:true, cancelable:true, composed:true, view:window,
-                         clientX:x, clientY:y, screenX:x, screenY:y,
-                         button:btn, buttons:btns, pointerId:1,
-                         pointerType:'mouse', isPrimary:true};
-                var ev = (type.indexOf('pointer') === 0) ? new PointerEvent(type, o) : new MouseEvent(type, o);
-                t.dispatchEvent(ev);
-              }
-              fire('pointermove', -1, 0); fire('mousemove', -1, 0);
-              fire('pointerdown', 2, 2);  fire('mousedown', 2, 2);
-              fire('pointerup', 2, 0);    fire('mouseup', 2, 0);
-              fire('contextmenu', 2, 0);
-            })();
-        """.trimIndent()
     }
 
     // ======================================================================
-    // Modelo: teclas, celdas, botones del radial
+    // Modelo
     // ======================================================================
 
     private class Key(
@@ -112,12 +60,6 @@ class GamepadOverlay(
         val scanCode: Int,
         val repeat: Boolean = false,
         val slide: Boolean = false,
-        val rightClick: Boolean = false,
-        /**
-         * Si != null, en vez de despachar un KeyEvent nativo, se despacha un
-         * KeyboardEvent sintetico en JS con key/code = jsEventKey. Se usa para
-         * ESC porque el pipeline nativo de Android/WebView se lo come.
-         */
         val jsEventKey: String? = null
     )
 
@@ -131,24 +73,17 @@ class GamepadOverlay(
         val rect = RectF()
     }
 
-    // Declaraciones movidas FUERA de RadialMenu (arregla "Enum class is not allowed here").
-    private enum class Act { ESC, ATK, ENTER, DCLICK, GAMEPAD, HELP, CLOSE }
+    private enum class Act { ESC, ATK, ENTER, GAMEPAD, HELP, CLOSE }
     private class Btn(val act: Act, val label: String, val angleDeg: Float)
 
-    // ESC va por JS para que no lo consuma Android/WebView y cierre la app.
     private val kEsc = Key("Esc", KeyEvent.KEYCODE_ESCAPE, 1, jsEventKey = "Escape")
-
     private val kQ = Key("Q", KeyEvent.KEYCODE_Q, 16)
     private val kW = Key("\u2191", KeyEvent.KEYCODE_W, 17, repeat = true, slide = true)
     private val kE = Key("E", KeyEvent.KEYCODE_E, 18)
     private val kA = Key("\u2190", KeyEvent.KEYCODE_A, 30, repeat = true, slide = true)
     private val kS = Key("\u2193", KeyEvent.KEYCODE_S, 31, repeat = true, slide = true)
     private val kD = Key("\u2192", KeyEvent.KEYCODE_D, 32, repeat = true, slide = true)
-
-    // ENTER para el mando clasico (sustituye al antiguo R-Click).
     private val kEnter = Key("\u21B5", KeyEvent.KEYCODE_ENTER, 28)
-    // Key virtual para el boton DCLICK del menu radial.
-    private val kRClick = Key("R-Click", 0, 0, rightClick = true)
 
     private val kUp = Key("\u2191", KeyEvent.KEYCODE_DPAD_UP, 103, repeat = true, slide = true)
     private val kLeft = Key("\u2190", KeyEvent.KEYCODE_DPAD_LEFT, 105, repeat = true, slide = true)
@@ -161,7 +96,7 @@ class GamepadOverlay(
     }
 
     // ======================================================================
-    // Inyeccion de teclas en el WebView
+    // Inyección de teclas
     // ======================================================================
 
     private val downTimes = HashMap<Key, Long>()
@@ -172,16 +107,12 @@ class GamepadOverlay(
         val down = downTimes[k] ?: now
         val ev = KeyEvent(
             down, now, action, k.keyCode, repeatCount,
-            0,
-            KeyCharacterMap.VIRTUAL_KEYBOARD,
-            k.scanCode,
-            0,
+            0, KeyCharacterMap.VIRTUAL_KEYBOARD, k.scanCode, 0,
             InputDevice.SOURCE_KEYBOARD
         )
         webView.dispatchKeyEvent(ev)
     }
 
-    /** Devuelve el JS que despacha un KeyboardEvent sintetico en el DOM del juego. */
     private fun jsKeyboardEvent(type: String, keyName: String, keyCode: Int): String = """
         (function(){
           var t = document.activeElement || document.body || document.documentElement;
@@ -199,13 +130,7 @@ class GamepadOverlay(
 
     private fun pressKey(k: Key, haptic: Boolean = true) {
         if (haptic) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-        if (k.rightClick) {
-            webView.evaluateJavascript(JS_HOOK, null)
-            webView.evaluateJavascript(JS_RCLICK, null)
-            return
-        }
         if (k.jsEventKey != null) {
-            // ESC (u otras teclas "problematicas"): solo por JS, sin pipeline nativo.
             webView.evaluateJavascript(jsKeyboardEvent("keydown", k.jsEventKey, k.keyCode), null)
             return
         }
@@ -227,7 +152,6 @@ class GamepadOverlay(
     }
 
     private fun releaseKey(k: Key) {
-        if (k.rightClick) return
         if (k.jsEventKey != null) {
             webView.evaluateJavascript(jsKeyboardEvent("keyup", k.jsEventKey, k.keyCode), null)
             return
@@ -254,14 +178,11 @@ class GamepadOverlay(
         3, 2, allowSlide = true,
         cells = listOf(cQ, cUp, cWait, cLeft, cDown, cRight)
     )
-
-    // El mando clasico ahora usa ENTER en lugar de R-Click.
     private val rightPad = PadView(
         4, 3, allowSlide = false,
         cells = listOf(Cell(kEnter, 0, 0, rowSpan = 3)) +
             digits.mapIndexed { i, k -> Cell(k, 1 + i % 3, i / 3) }
     )
-
     private val escPad = PadView(1, 1, allowSlide = false, cells = listOf(Cell(kEsc, 0, 0)))
     private val closeBtn = CloseButton()
     private val modeSwitch = ModeSwitch()
@@ -306,7 +227,7 @@ class GamepadOverlay(
         applyMargins()
     }
 
-    // ---- Modo clasico / moderno ----
+    // ---- Modo ----
 
     private fun applyMode() {
         cUp.key = if (modern) kUp else kW
@@ -330,7 +251,7 @@ class GamepadOverlay(
         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
-    // ---- Margenes (respetan notch / cutout lateral) ----
+    // ---- Insets ----
 
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -346,7 +267,6 @@ class GamepadOverlay(
     private fun applyMargins() {
         val edge = dp(EDGE_DP).toInt()
         val top = dp(TOP_DP).toInt()
-
         val leftPadHeight = 2 * dp(CELL_DP) + dp(GAP_DP)
         val modeSwitchHeight = dp(30f)
 
@@ -380,13 +300,12 @@ class GamepadOverlay(
         requestLayout()
     }
 
-    // ---- Transiciones entre estados ----
+    // ---- Transiciones ----
 
     fun setGamepadActive(on: Boolean) {
         if (on == isGamepadOn) return
         isGamepadOn = on
         if (on) {
-            webView.evaluateJavascript(JS_HOOK, null)
             bubble.visibility = GONE
             controls.forEach {
                 it.animate().cancel()
@@ -422,7 +341,6 @@ class GamepadOverlay(
             radialMenu.visibility = VISIBLE
             radialMenu.alpha = 0f
             radialMenu.animate().alpha(1f).setDuration(160).start()
-            webView.evaluateJavascript(JS_HOOK, null)
         } else {
             radialMenu.cancelAll()
             radialMenu.animate().alpha(0f).setDuration(120).withEndAction {
@@ -465,7 +383,7 @@ class GamepadOverlay(
         downTimes.keys.toList().forEach { releaseKey(it) }
     }
 
-    // ---- Posicion de la burbuja (libre, sin snap a bordes) ----
+    // ---- Burbuja ----
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -488,7 +406,7 @@ class GamepadOverlay(
     }
 
     // ======================================================================
-    // Burbuja flotante (libre, doble toque abre el radial)
+    // Burbuja
     // ======================================================================
 
     private inner class Bubble : View(context) {
@@ -507,7 +425,6 @@ class GamepadOverlay(
         private var startX = 0f
         private var startY = 0f
         private var moved = false
-
         private val fade = Runnable { animate().alpha(0.45f).setDuration(300).start() }
 
         private val detector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
@@ -581,7 +498,7 @@ class GamepadOverlay(
     }
 
     // ======================================================================
-    // Menu radial (joystick central + 7 botones alrededor)
+    // Menú radial
     // ======================================================================
 
     private inner class RadialMenu : View(context) {
@@ -591,30 +508,24 @@ class GamepadOverlay(
         private val ringRadius = dp(112f)
         private val totalRadius = ringRadius + buttonRadius
 
-        // 7 botones equiespaciados, empezando por arriba (-90°) y en sentido horario.
+        // 6 botones a 60° desde arriba (sentido horario).
         private val buttons = listOf(
-            Btn(Act.ESC,     "ESC",   -90f),
-            Btn(Act.ATK,     "ATK",   -90f + 360f / 7f),
-            Btn(Act.ENTER,   "\u21B5", -90f + 2 * 360f / 7f),
-            Btn(Act.DCLICK,  "",      -90f + 3 * 360f / 7f),
-            Btn(Act.GAMEPAD, "",      -90f + 4 * 360f / 7f),
-            Btn(Act.HELP,    "?",     -90f + 5 * 360f / 7f),
-            Btn(Act.CLOSE,   "\u2715", -90f + 6 * 360f / 7f)
+            Btn(Act.ESC,     "ESC",    -90f),
+            Btn(Act.ATK,     "ATK",    -90f + 60f),
+            Btn(Act.ENTER,   "\u21B5", -90f + 120f),
+            Btn(Act.GAMEPAD, "",       -90f + 180f),
+            Btn(Act.HELP,    "?",      -90f + 240f),
+            Btn(Act.CLOSE,   "\u2715", -90f + 300f)
         )
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(85, 0, 0, 0) }
-        private val padFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 40, 70, 140) }
+        private val padFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(160, 40, 70, 140) }
         private val padRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(1.5f)
-            color = Color.argb(200, 150, 185, 255)
+            color = Color.argb(210, 150, 185, 255)
         }
-        private val knobFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(230, 95, 150, 255) }
-        private val knobRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(2f)
-            color = Color.argb(230, 180, 210, 255)
-        }
+        private val armActive = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(220, 95, 150, 255) }
         private val btnFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(205, 25, 40, 70) }
         private val btnFillOn = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(245, 95, 150, 255) }
         private val btnRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -628,13 +539,15 @@ class GamepadOverlay(
             typeface = Typeface.DEFAULT_BOLD
             setShadowLayer(dp(2f), 0f, dp(1f), Color.BLACK)
         }
-        private val iconStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val enterStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = dp(1.8f)
+            strokeWidth = dp(2.5f)
             color = Color.WHITE
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
         }
         private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-        private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(190, 200, 220, 255) }
+        private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 220, 235, 255) }
 
         private var menuCx = 0f
         private var menuCy = 0f
@@ -681,24 +594,7 @@ class GamepadOverlay(
             val cy = menuCy
 
             c.drawCircle(cx, cy, totalRadius + dp(8f), bgPaint)
-
-            c.drawCircle(cx, cy, centerRadius, padFill)
-            c.drawCircle(cx, cy, centerRadius, padRing)
-            drawDirArrows(c, cx, cy)
-
-            val knobR = centerRadius * 0.35f
-            if (joyPointerId != -1) {
-                val maxDist = centerRadius * 0.55f
-                val dist = hypot(joyDx, joyDy)
-                val f = if (dist > maxDist) maxDist / dist else 1f
-                val kx = cx + joyDx * f
-                val ky = cy + joyDy * f
-                c.drawCircle(kx, ky, knobR, knobFill)
-                c.drawCircle(kx, ky, knobR, knobRing)
-            } else {
-                c.drawCircle(cx, cy, knobR, knobFill)
-                c.drawCircle(cx, cy, knobR, knobRing)
-            }
+            drawCenterPad(c, cx, cy)
 
             for (btn in buttons) {
                 val (bx, by) = btnCenter(btn)
@@ -706,29 +602,86 @@ class GamepadOverlay(
                 c.drawCircle(bx, by, buttonRadius, if (pressed) btnFillOn else btnFill)
                 c.drawCircle(bx, by, buttonRadius, btnRing)
                 when (btn.act) {
-                    Act.DCLICK -> drawMouseIcon(c, bx, by, buttonRadius)
+                    Act.ENTER -> drawEnterIcon(c, bx, by, buttonRadius)
                     Act.GAMEPAD -> drawDpadIcon(c, bx, by, buttonRadius)
                     else -> drawLabel(c, btn.label, bx, by, buttonRadius)
                 }
             }
         }
 
-        private fun drawDirArrows(c: Canvas, cx: Float, cy: Float) {
-            val s = centerRadius * 0.7f
-            val t = dp(3.5f)
+        // --- D-pad central (cruz sin X) ---
+
+        private fun drawCenterPad(c: Canvas, cx: Float, cy: Float) {
+            val R = centerRadius * 0.85f
+            val T = R * 0.42f
+            val cr = dp(7f)
+
+            val h = Path().apply { addRoundRect(cx - R, cy - T, cx + R, cy + T, cr, cr, Path.Direction.CW) }
+            val v = Path().apply { addRoundRect(cx - T, cy - R, cx + T, cy + R, cr, cr, Path.Direction.CW) }
+            val cross = Path().apply { op(h, v, Path.Op.UNION) }
+
+            c.drawPath(cross, padFill)
+            c.drawPath(cross, padRing)
+
+            val dirs = if (joyPointerId != -1) activeDirections(joyDx, joyDy) else emptySet()
+            if ("up" in dirs) {
+                val arm = Path().apply { addRoundRect(cx - T, cy - R, cx + T, cy, cr, cr, Path.Direction.CW) }
+                c.drawPath(arm, armActive)
+            }
+            if ("down" in dirs) {
+                val arm = Path().apply { addRoundRect(cx - T, cy, cx + T, cy + R, cr, cr, Path.Direction.CW) }
+                c.drawPath(arm, armActive)
+            }
+            if ("left" in dirs) {
+                val arm = Path().apply { addRoundRect(cx - R, cy - T, cx, cy + T, cr, cr, Path.Direction.CW) }
+                c.drawPath(arm, armActive)
+            }
+            if ("right" in dirs) {
+                val arm = Path().apply { addRoundRect(cx, cy - T, cx + R, cy + T, cr, cr, Path.Direction.CW) }
+                c.drawPath(arm, armActive)
+            }
+
+            drawArmArrow(c, cx, cy, "up")
+            drawArmArrow(c, cx, cy, "down")
+            drawArmArrow(c, cx, cy, "left")
+            drawArmArrow(c, cx, cy, "right")
+        }
+
+        private fun drawArmArrow(c: Canvas, cx: Float, cy: Float, dir: String) {
+            val R = centerRadius * 0.85f
+            val T = R * 0.42f
+            val ah = T * 0.55f
+            val al = T * 0.9f
+            val inset = dp(3f)
+
             val p = Path()
-            p.moveTo(cx, cy - s); p.lineTo(cx - t, cy - s + t * 1.5f); p.lineTo(cx + t, cy - s + t * 1.5f); p.close()
-            c.drawPath(p, arrowPaint)
-            p.reset()
-            p.moveTo(cx, cy + s); p.lineTo(cx - t, cy + s - t * 1.5f); p.lineTo(cx + t, cy + s - t * 1.5f); p.close()
-            c.drawPath(p, arrowPaint)
-            p.reset()
-            p.moveTo(cx - s, cy); p.lineTo(cx - s + t * 1.5f, cy - t); p.lineTo(cx - s + t * 1.5f, cy + t); p.close()
-            c.drawPath(p, arrowPaint)
-            p.reset()
-            p.moveTo(cx + s, cy); p.lineTo(cx + s - t * 1.5f, cy - t); p.lineTo(cx + s - t * 1.5f, cy + t); p.close()
+            when (dir) {
+                "up" -> {
+                    p.moveTo(cx, cy - R + inset)
+                    p.lineTo(cx - ah, cy - R + inset + al)
+                    p.lineTo(cx + ah, cy - R + inset + al)
+                }
+                "down" -> {
+                    p.moveTo(cx, cy + R - inset)
+                    p.lineTo(cx - ah, cy + R - inset - al)
+                    p.lineTo(cx + ah, cy + R - inset - al)
+                }
+                "left" -> {
+                    p.moveTo(cx - R + inset, cy)
+                    p.lineTo(cx - R + inset + al, cy - ah)
+                    p.lineTo(cx - R + inset + al, cy + ah)
+                }
+                "right" -> {
+                    p.moveTo(cx + R - inset, cy)
+                    p.lineTo(cx + R - inset - al, cy - ah)
+                    p.lineTo(cx + R - inset - al, cy + ah)
+                }
+            }
+            p.close()
             c.drawPath(p, arrowPaint)
         }
+
+        // --- Labels / iconos ---
 
         private fun drawLabel(c: Canvas, label: String, cx: Float, cy: Float, r: Float) {
             textPaint.textSize = when {
@@ -740,17 +693,20 @@ class GamepadOverlay(
             c.drawText(label, cx, ty, textPaint)
         }
 
-        private fun drawMouseIcon(c: Canvas, cx: Float, cy: Float, r: Float) {
-            val w = r * 0.45f
-            val h = r * 0.72f
-            val rect = RectF(cx - w, cy - h / 2f, cx + w, cy + h / 2f)
-            val corner = w * 0.6f
-            c.drawRoundRect(rect, corner, corner, iconStroke)
-            val splitY = cy - h / 2f + h * 0.4f
-            c.drawLine(cx, cy - h / 2f, cx, splitY, iconStroke)
-            c.drawLine(cx - w, splitY, cx + w, splitY, iconStroke)
-            val rRect = RectF(cx + dp(1f), cy - h / 2f + dp(1f), cx + w - dp(1f), splitY - dp(1f))
-            c.drawRoundRect(rRect, corner * 0.5f, corner * 0.5f, iconFill)
+        private fun drawEnterIcon(c: Canvas, cx: Float, cy: Float, r: Float) {
+            val s = r * 0.85f
+            val body = Path()
+            body.moveTo(cx + 0.5f * s, cy - 0.65f * s)
+            body.lineTo(cx + 0.5f * s, cy + 0.25f * s)
+            body.lineTo(cx - 0.4f * s, cy + 0.25f * s)
+            c.drawPath(body, enterStroke)
+
+            val arrow = Path()
+            arrow.moveTo(cx - 0.78f * s, cy + 0.25f * s)
+            arrow.lineTo(cx - 0.32f * s, cy - 0.08f * s)
+            arrow.lineTo(cx - 0.32f * s, cy + 0.58f * s)
+            arrow.close()
+            c.drawPath(arrow, iconFill)
         }
 
         private fun drawDpadIcon(c: Canvas, cx: Float, cy: Float, r: Float) {
@@ -771,6 +727,8 @@ class GamepadOverlay(
             c.drawCircle(cx, cy, t * 0.9f, iconFill)
         }
 
+        // --- Botones / acciones ---
+
         private fun findButton(x: Float, y: Float): Btn? {
             val tol = buttonRadius * 1.2f
             return buttons.firstOrNull { btn ->
@@ -784,7 +742,6 @@ class GamepadOverlay(
                 Act.ESC -> pressKey(kEsc)
                 Act.ATK -> pressKey(digits[0])
                 Act.ENTER -> pressKey(kEnter)
-                Act.DCLICK -> pressKey(kRClick)
                 else -> {}
             }
         }
@@ -807,6 +764,8 @@ class GamepadOverlay(
             }
         }
 
+        // --- Joystick de dirección ---
+
         private fun updateJoy(dx: Float, dy: Float) {
             val keys = directionKeys(dx, dy)
             val oldKeys = joyKeys[joyPointerId] ?: mutableSetOf()
@@ -820,25 +779,35 @@ class GamepadOverlay(
             joyKeys.remove(joyPointerId)?.forEach { releaseKey(it) }
         }
 
-        private fun directionKeys(dx: Float, dy: Float): List<Key> {
-            if (hypot(dx, dy) < dp(12f)) return emptyList()
+        private fun activeDirections(dx: Float, dy: Float): Set<String> {
+            if (hypot(dx, dy) < dp(12f)) return emptySet()
             val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble()))
             val sector = (((angle + 22.5 + 360) % 360) / 45).toInt() % 8
+            return when (sector) {
+                0 -> setOf("right")
+                1 -> setOf("down", "right")
+                2 -> setOf("down")
+                3 -> setOf("down", "left")
+                4 -> setOf("left")
+                5 -> setOf("up", "left")
+                6 -> setOf("up")
+                7 -> setOf("up", "right")
+                else -> emptySet()
+            }
+        }
+
+        private fun directionKeys(dx: Float, dy: Float): List<Key> {
+            val dirs = activeDirections(dx, dy)
             val up = if (modern) kUp else kW
             val down = if (modern) kDown else kS
             val left = if (modern) kLeft else kA
             val right = if (modern) kRight else kD
-            return when (sector) {
-                0 -> listOf(right)
-                1 -> listOf(down, right)
-                2 -> listOf(down)
-                3 -> listOf(down, left)
-                4 -> listOf(left)
-                5 -> listOf(up, left)
-                6 -> listOf(up)
-                7 -> listOf(up, right)
-                else -> emptyList()
-            }
+            val out = mutableListOf<Key>()
+            if ("up" in dirs) out.add(up)
+            if ("down" in dirs) out.add(down)
+            if ("left" in dirs) out.add(left)
+            if ("right" in dirs) out.add(right)
+            return out
         }
 
         fun cancelAll() {
@@ -878,7 +847,6 @@ class GamepadOverlay(
                         parent?.requestDisallowInterceptTouchEvent(true)
                         return true
                     }
-                    // toque fuera de todo: deja pasar al juego
                     return false
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -926,7 +894,7 @@ class GamepadOverlay(
     }
 
     // ======================================================================
-    // Ayuda (en ingles)
+    // Ayuda
     // ======================================================================
 
     private inner class HelpView : View(context) {
@@ -956,7 +924,7 @@ BUBBLE (white circle)
   Double-tap: open the radial menu.
   Drag: move it anywhere on screen.
 
-CENTER PAD (large circle)
+CENTER D-PAD (cross)
   8-way movement joystick (WASD / Arrows).
 
 ESC
@@ -967,10 +935,6 @@ ATK
 
 ENTER (enter symbol)
   Press the Enter key.
-
-DCLICK (mouse icon)
-  Right mouse click at the last touched
-  position on the game.
 
 GAMEPAD (d-pad icon)
   Open the classic gamepad overlay.
@@ -1008,7 +972,7 @@ X (close)
     }
 
     // ======================================================================
-    // Switch Clasico / Moderno (mando clasico)
+    // ModeSwitch / CloseButton / PadView
     // ======================================================================
 
     private inner class ModeSwitch : View(context) {
@@ -1051,10 +1015,6 @@ X (close)
         }
     }
 
-    // ======================================================================
-    // Boton X del mando clasico (vuelve a la burbuja)
-    // ======================================================================
-
     private inner class CloseButton : View(context) {
         private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(170, 12, 18, 34) }
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1088,10 +1048,6 @@ X (close)
             c.drawLine(cx - d, cy + d, cx + d, cy - d, cross)
         }
     }
-
-    // ======================================================================
-    // Panel de botones del mando clasico (multitouch)
-    // ======================================================================
 
     private inner class PadView(
         private val cols: Int,
