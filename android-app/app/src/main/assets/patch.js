@@ -117,6 +117,25 @@
 //   - La tolerancia de movimiento (SORT_SLOP_DIP) se da en pixeles FISICOS
 //     (dip) y se convierte a px CSS segun la escala del viewport virtual.
 //
+// -----------------------------------------------------------------------------
+// v4.7.0 — ZOOM (pellizco) y desplazamiento del mapa con el DEDO:
+//   - CAUSA (layout-top, controlador de camara X_): el zoom usa Pointer Events
+//     (mapa de punteros activos; con 2 dedos escala segun la distancia entre
+//     ellos) y en PC la rueda (wheel). El pellizco termina cuando llega un
+//     pointercancel. Es el mismo problema que el arrastre de personajes:
+//     el canvas del mapa (clase .battle-view en combate, #view en el mapa
+//     del mundo) NO tiene touch-action en el CSS de la app principal (la regla
+//     "#view,#stage{touch-action:none}" vive en style-*.css, que solo se carga
+//     en las rutas especiales). Sin touch-action:none el navegador reclama el
+//     pellizco/desplazamiento como gesto nativo y cancela los punteros tras
+//     unos pocos pixeles: el zoom sube/baja "un poquito" aunque los dedos
+//     sigan en la pantalla.
+//   - FIX (MAP_TOUCH_FIX): touch-action:none sobre esos canvas. A diferencia de
+//     las tarjetas, aqui no hace falta pulsacion larga: el lienzo de juego no
+//     debe hacer scroll nativo, y el juego ya distingue toque / arrastre
+//     (umbral de 8px) / pellizco. El zoom nativo del WebView sigue apagado
+//     (setSupportZoom(false) + LOCK_ZOOM): solo actua el zoom del propio juego.
+//
 // Los logs se ven en:
 //   - chrome://inspect  (con el movil por USB, WebView debugging activo)
 //   - adb logcat -s chromium:I   (o "dev.bat logs-all chromium")
@@ -124,7 +143,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.6.0';
+  const VERSION = '4.7.0';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -244,6 +263,9 @@
     SORT_TOUCH_FIX: true,
     SORT_HOLD_MS: 350,
     SORT_SLOP_DIP: 10,
+    // v4.7: pellizco (zoom) y desplazamiento del mapa con el dedo.
+    //   true = touch-action:none en los canvas del mapa (ver changelog).
+    MAP_TOUCH_FIX: true,
   };
 
   // ===== 0) devicePixelRatio con tope (FIX de FPS) ==========================
@@ -1106,6 +1128,42 @@
         CONFIG.SORT_SLOP_DIP + 'dip (~' + slopCss().toFixed(0) + 'px CSS)');
   })();
 
+  // ===== 3d) Zoom/desplazamiento del mapa con el dedo (v4.7) ================
+  // touch-action:none en los canvas del mapa para que el navegador no robe el
+  // pellizco / arrastre (pointercancel). Ver el changelog v4.7.0.
+  const MT = { on: !!CONFIG.MAP_TOUCH_FIX };
+  window.__ffta2Patch.mapTouch = MT;
+  if (MT.on) (function mapTouchFix() {
+    // .battle-view : canvas del combate (main-*.js lo crea con esa clase)
+    // #view        : canvas del mapa del mundo / escena principal
+    const css = 'canvas.battle-view,canvas#view,.battle-view,#view{' +
+                'touch-action:none!important;' +
+                '-webkit-user-select:none!important;user-select:none!important;' +
+                '-webkit-touch-callout:none!important}';
+    const addStyle = () => {
+      if (document.getElementById('ffta2-map-touch-fix')) return;
+      const root = document.head || document.documentElement;
+      if (!root) return;
+      const st = document.createElement('style');
+      st.id = 'ffta2-map-touch-fix';
+      st.textContent = css;
+      root.appendChild(st);
+    };
+    addStyle();
+    document.addEventListener('DOMContentLoaded', addStyle);
+
+    // Telemetria: cuantos pointercancel tactiles llegan a un canvas del mapa
+    // (con el fix deberia ser ~0 durante un pellizco). Ver
+    // __ffta2Patch.mapTouch.cancels desde chrome://inspect.
+    MT.cancels = 0;
+    window.addEventListener('pointercancel', (e) => {
+      if (e.pointerType === 'touch' && e.target && e.target.closest &&
+          e.target.closest('canvas.battle-view, canvas#view')) MT.cancels++;
+    }, true);
+
+    log('mapTouch: touch-action:none en canvas del mapa (pellizco/zoom con el dedo)');
+  })();
+
   log('patch.js cargado: layout=' + CONFIG.LAYOUT +
       ', css=' + (cssActive ? 'desktop' : 'nativo') + ', pointer=fine, zoom=' + (CONFIG.LOCK_ZOOM ? 'bloqueado' : 'libre') +
       ', dpr<=' + (CONFIG.MAX_DPR || 'real') +
@@ -1114,5 +1172,6 @@
       ', renderScale=' + (RS.on ? CONFIG.RENDER_SCALE.toFixed(3) : 'off') +
       ', readFreq=' + RF.mode +
       ', roDevPx=' + (ROE.on ? 'escalado x' + ROE.scale.toFixed(4) : 'off') +
-      ', sortTouch=' + (ST.on ? CONFIG.SORT_HOLD_MS + 'ms' : 'off'));
+      ', sortTouch=' + (ST.on ? CONFIG.SORT_HOLD_MS + 'ms' : 'off') +
+      ', mapTouch=' + (MT.on ? 'on' : 'off'));
 })();
