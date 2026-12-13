@@ -96,6 +96,27 @@
 //     El diagnostico de canvas ahora confirma "N/N canvas al tope" cuando el
 //     fix aplica.
 //
+// -----------------------------------------------------------------------------
+// v4.6.0 — arrastrar para reordenar personajes con el DEDO (seleccion de
+//   personajes / estrategia):
+//   - CAUSA (main-D1gRUvhc.js, hook sortable Lu): el arrastre arranca a los
+//     8px de movimiento en pointermove y termina en pointerup O pointercancel.
+//     Con el dedo, sin touch-action:none, el navegador reclama el gesto como
+//     scroll y dispara pointercancel -> el juego lo interpreta como "soltar".
+//     El juego preve un modo tactil (opcion `hold` + preventDefault en
+//     touchmove) pero ninguna lista lo activa, porque en movil nativo el
+//     reordenado se desactiva (layout movil). Aqui forzamos layout de
+//     escritorio, asi que el arrastre queda activo con puntero tactil.
+//   - FIX (SORT_TOUCH_FIX): pulsacion larga (SORT_HOLD_MS) sobre una tarjeta
+//     [data-sortable-place] arma el arrastre; el resto de gestos sigue siendo
+//     scroll normal (sin touch-action:none). Se retiene el pointerdown tactil
+//     y, tras la pulsacion larga, se reenvia al juego como pointerdown
+//     sintetico (pointerType 'mouse', para que arme al instante). Mientras el
+//     arrastre esta armado, un touchmove no pasivo hace preventDefault para
+//     que el navegador no robe el gesto (sin pointercancel).
+//   - La tolerancia de movimiento (SORT_SLOP_DIP) se da en pixeles FISICOS
+//     (dip) y se convierte a px CSS segun la escala del viewport virtual.
+//
 // Los logs se ven en:
 //   - chrome://inspect  (con el movil por USB, WebView debugging activo)
 //   - adb logcat -s chromium:I   (o "dev.bat logs-all chromium")
@@ -103,7 +124,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.5.0';
+  const VERSION = '4.6.0';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -213,6 +234,16 @@
     // Solo se escalan canvas cuyo ancho logico sea >= este valor (los pequenos
     // -minimapa, iconos- se dejan intactos).
     RENDER_MIN_W: 1000,
+    // v4.6: arrastrar para reordenar personajes con el dedo (ver changelog).
+    //   SORT_TOUCH_FIX : true = activo (pulsacion larga arma el arrastre).
+    //   SORT_HOLD_MS   : ms de pulsacion larga. 250-400 razonable; <200 se
+    //                    confunde con el scroll.
+    //   SORT_SLOP_DIP  : tolerancia de movimiento (en pixeles fisicos/dip)
+    //                    durante la pulsacion; si el dedo se mueve mas, se
+    //                    considera scroll y no se arma el arrastre.
+    SORT_TOUCH_FIX: true,
+    SORT_HOLD_MS: 350,
+    SORT_SLOP_DIP: 10,
   };
 
   // ===== 0) devicePixelRatio con tope (FIX de FPS) ==========================
@@ -971,6 +1002,110 @@
     requestAnimationFrame(loop);
   })();
 
+  // ===== 3c) Reordenar personajes con el dedo (v4.6) ========================
+  // Pulsacion larga arma el arrastre; el resto de gestos sigue siendo scroll.
+  // Ver el changelog v4.6.0 para la causa. Telemetria: __ffta2Patch.sortTouch.
+  const ST = { on: !!CONFIG.SORT_TOUCH_FIX, armed: 0, cancelled: 0 };
+  window.__ffta2Patch.sortTouch = ST;
+  if (ST.on) (function sortTouchFix() {
+    const SEL = '[data-sortable-place]';
+    const HOLD_MS = CONFIG.SORT_HOLD_MS;
+
+    // px CSS por px fisico (dip). Con el viewport virtual de 1920px en un
+    // movil de ~412dip salen ~4.7 px CSS por dip: la tolerancia hay que
+    // darla en dip o 8 px CSS serian apenas ~1.7dip (temblor del dedo).
+    const slopCss = () => {
+      const sw = (window.screen && screen.width) || window.innerWidth || 1;
+      const ratio = Math.min(8, Math.max(1, (window.innerWidth || sw) / sw));
+      return CONFIG.SORT_SLOP_DIP * ratio;
+    };
+
+    // Solo evitar seleccion de texto / callout (NO touch-action: eso quitaria
+    // el scroll sobre las tarjetas).
+    const css = SEL + '{-webkit-user-select:none!important;user-select:none!important;' +
+                '-webkit-touch-callout:none!important}';
+    const addStyle = () => {
+      if (document.getElementById('ffta2-sortable-touch-fix')) return;
+      const root = document.head || document.documentElement;
+      if (!root) return;
+      const st = document.createElement('style');
+      st.id = 'ffta2-sortable-touch-fix';
+      st.textContent = css;
+      root.appendChild(st);
+    };
+    addStyle();
+    document.addEventListener('DOMContentLoaded', addStyle);
+
+    let pending = null;  // pulsacion larga en espera
+    let armed = false;   // arrastre armado -> bloquear scroll
+
+    const cancelPending = () => {
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      pending = null;
+      ST.cancelled++;
+    };
+
+    // 1) Retener el pointerdown tactil hasta confirmar la pulsacion larga.
+    //    stopPropagation en captura (document): el handler de Preact, que
+    //    esta en el propio elemento, no lo recibe todavia.
+    document.addEventListener('pointerdown', (e) => {
+      if (!e.isTrusted || e.pointerType !== 'touch' || !e.isPrimary) return;
+      const el = e.target && e.target.closest && e.target.closest(SEL);
+      if (!el) return;
+      e.stopPropagation();
+      if (pending) { clearTimeout(pending.timer); pending = null; }
+
+      const sx = e.clientX, sy = e.clientY, id = e.pointerId;
+      pending = {
+        sx, sy, slop: slopCss(),
+        timer: setTimeout(() => {
+          pending = null;
+          if (!el.isConnected) return;
+          armed = true;
+          ST.armed++;
+          try { navigator.vibrate && navigator.vibrate(12); } catch (_) {}
+          el.dispatchEvent(new PointerEvent('pointerdown', {
+            bubbles: true, cancelable: true, composed: true,
+            pointerId: id, pointerType: 'mouse', isPrimary: true,
+            button: 0, buttons: 1, clientX: sx, clientY: sy,
+          }));
+        }, HOLD_MS),
+      };
+    }, true);
+
+    // 2) Si se mueve antes de tiempo -> es scroll, no arrastre.
+    window.addEventListener('pointermove', (e) => {
+      if (pending && e.isTrusted &&
+          Math.hypot(e.clientX - pending.sx, e.clientY - pending.sy) > pending.slop) {
+        cancelPending();
+      }
+    }, true);
+
+    // 3) Fin del gesto: limpiar estado.
+    const end = () => {
+      if (pending) cancelPending();
+      armed = false;
+    };
+    window.addEventListener('pointerup', end, true);
+    window.addEventListener('pointercancel', end, true);
+    window.addEventListener('touchend', end, true);
+    window.addEventListener('touchcancel', end, true);
+
+    // 4) Armado: impedir que el navegador haga scroll (evita el pointercancel).
+    document.addEventListener('touchmove', (e) => {
+      if (armed && e.cancelable) e.preventDefault();
+    }, { passive: false, capture: true });
+
+    // 5) Sin menu contextual del long-press sobre las tarjetas.
+    document.addEventListener('contextmenu', (e) => {
+      if (e.target && e.target.closest && e.target.closest(SEL)) e.preventDefault();
+    }, true);
+
+    log('sortTouch: pulsacion larga ' + HOLD_MS + 'ms, tolerancia ' +
+        CONFIG.SORT_SLOP_DIP + 'dip (~' + slopCss().toFixed(0) + 'px CSS)');
+  })();
+
   log('patch.js cargado: layout=' + CONFIG.LAYOUT +
       ', css=' + (cssActive ? 'desktop' : 'nativo') + ', pointer=fine, zoom=' + (CONFIG.LOCK_ZOOM ? 'bloqueado' : 'libre') +
       ', dpr<=' + (CONFIG.MAX_DPR || 'real') +
@@ -978,5 +1113,6 @@
       (CONFIG.FRAME_CAP ? (', frameCap=' + CONFIG.FRAME_CAP + 'fps') : '') +
       ', renderScale=' + (RS.on ? CONFIG.RENDER_SCALE.toFixed(3) : 'off') +
       ', readFreq=' + RF.mode +
-      ', roDevPx=' + (ROE.on ? 'escalado x' + ROE.scale.toFixed(4) : 'off'));
+      ', roDevPx=' + (ROE.on ? 'escalado x' + ROE.scale.toFixed(4) : 'off') +
+      ', sortTouch=' + (ST.on ? CONFIG.SORT_HOLD_MS + 'ms' : 'off'));
 })();
