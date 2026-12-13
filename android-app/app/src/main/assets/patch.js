@@ -72,6 +72,30 @@
 //     recopies}. copies/recopies altos = canvas que muta y se lee (candidato
 //     a revision del modo).
 //
+// -----------------------------------------------------------------------------
+// v4.5.0 — fix de los canvas que escapaban al tope MAX_DPR (delatados por el
+//   canvasCheck en los logs: 19/26 canvas con ratio ~2.8125):
+//   - CAUSA (ingenieria inversa, main-D1gRUvhc.js, fn Kc): el juego dimensiona
+//     sus canvas VISIBLES con ResizeObserver {box:'device-pixel-content-box'}
+//     usando entry.devicePixelContentBoxSize[0].inlineSize/blockSize como
+//     backing-store. Esa API es NATIVA y devuelve PIXELES FISICOS del
+//     dispositivo: NO pasa por window.devicePixelRatio, asi que el tope
+//     MAX_DPR de la v4.2 no la afectaba y esos canvas quedaban a
+//     cssPx*dprReal (7.9x pixeles de lo necesario = fill de GPU tirado).
+//     No era "el parche llego tarde": el parche llega antes que el bundle;
+//     el juego simplemente leia los pixeles fisicos por otra via.
+//   - FIX: se redefine el getter de
+//     ResizeObserverEntry.prototype.devicePixelContentBoxSize para escalar
+//     el valor nativo por MAX_DPR/REAL_DPR (= lo que el juego calcularia en
+//     un PC con dpr 1). Fallback: si el getter no esta en el prototipo, se
+//     envuelve el callback en el constructor ResizeObserver y se redefine
+//     la propiedad en cada entry. El fallback del propio juego
+//     (contentRect*window.devicePixelRatio, ya capado) produce el mismo
+//     valor, asi que ambas rutas quedan coherentes.
+//   - Telemetria: window.__ffta2Patch.ro = {on, mode, scale, reads, entries}.
+//     El diagnostico de canvas ahora confirma "N/N canvas al tope" cuando el
+//     fix aplica.
+//
 // Los logs se ven en:
 //   - chrome://inspect  (con el movil por USB, WebView debugging activo)
 //   - adb logcat -s chromium:I   (o "dev.bat logs-all chromium")
@@ -79,7 +103,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.4.0';
+  const VERSION = '4.5.0';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -208,6 +232,86 @@
   } else {
     log('devicePixelRatio:', REAL_DPR, '(sin tope)');
   }
+
+  // ===== 0a) ResizeObserver: devicePixelContentBoxSize (v4.5) ================
+  // El juego dimensiona sus canvas visibles con ResizeObserver
+  // {box:'device-pixel-content-box'} leyendo devicePixelContentBoxSize[0]
+  // (píxeles FISICOS nativos). El tope MAX_DPR no llega a esa API, asi que
+  // aqui se escala el valor por MAX_DPR/REAL_DPR: el juego recibe lo mismo
+  // que recibiria en un PC (dpr 1) y su propio fallback
+  // (contentRect*window.devicePixelRatio capado) da valores identicos.
+  const ROE = { on: false, mode: 'off', scale: 1, reads: 0, entries: 0 };
+  (function patchDevicePixelContentBox() {
+    if (!(CONFIG.MAX_DPR > 0) || !(REAL_DPR > CONFIG.MAX_DPR)) {
+      ROE.mode = 'no-op (dpr real <= tope)';
+      return;
+    }
+    const scale = CONFIG.MAX_DPR / REAL_DPR;
+    ROE.scale = scale;
+    const scaledArray = (a) => [{
+      inlineSize: Math.max(0, Math.round(a[0].inlineSize * scale)),
+      blockSize:  Math.max(0, Math.round(a[0].blockSize * scale)),
+    }];
+    // Via 1 (preferida): getter del prototipo -> cubre cualquier observer.
+    try {
+      const proto = window.ResizeObserverEntry && ResizeObserverEntry.prototype;
+      const d = proto && Object.getOwnPropertyDescriptor(proto, 'devicePixelContentBoxSize');
+      if (d && d.get) {
+        const nativeGet = d.get;
+        const counted = new WeakSet();
+        Object.defineProperty(proto, 'devicePixelContentBoxSize', {
+          get() {
+            ROE.reads++;
+            const a = nativeGet.call(this);
+            if (!a || !a[0]) return a;   // vacio: no observado con esa box
+            if (!counted.has(this)) { counted.add(this); ROE.entries++; }
+            return scaledArray(a);
+          },
+          configurable: true, enumerable: true,
+        });
+        ROE.on = true; ROE.mode = 'prototype';
+        log('ResizeObserver: devicePixelContentBoxSize escalado x' + scale.toFixed(4) +
+            ' (fix canvas ratio ~' + REAL_DPR + ' -> ' + CONFIG.MAX_DPR + ')');
+        return;
+      }
+    } catch (e) {
+      warn('ResizeObserver: via prototipo fallo, probando constructor:', e);
+    }
+    // Via 2 (fallback): envolver el callback del constructor y redefinir la
+    // propiedad como own-property en cada entry entregado.
+    try {
+      const NativeRO = window.ResizeObserver;
+      if (!NativeRO) { ROE.mode = 'sin ResizeObserver'; return; }
+      function PatchedRO(callback) {
+        const wrapped = (entries, obs) => {
+          try {
+            for (const en of entries) {
+              const a = en && en.devicePixelContentBoxSize;
+              if (a && a[0]) {
+                ROE.entries++;
+                try {
+                  Object.defineProperty(en, 'devicePixelContentBoxSize', {
+                    value: scaledArray(a), configurable: true, enumerable: true,
+                  });
+                } catch (e2) { /* entry sellado: valor original */ }
+              }
+            }
+          } catch (e3) { /* nunca romper la entrega de entradas */ }
+          return callback(entries, obs);
+        };
+        return new NativeRO(wrapped);
+      }
+      PatchedRO.prototype = NativeRO.prototype;
+      Object.defineProperty(window, 'ResizeObserver', {
+        value: PatchedRO, writable: true, configurable: true,
+      });
+      ROE.on = true; ROE.mode = 'constructor';
+      log('ResizeObserver: callbacks envueltos (fallback) x' + scale.toFixed(4));
+    } catch (e) {
+      warn('ERROR parcheando ResizeObserver:', e);
+    }
+  })();
+  window.__ffta2Patch.ro = ROE;
 
   // ===== 0b) Tope de fps experimental =======================================
   // Solo si CONFIG.FRAME_CAP > 0. Corre antes que el bundle: envolvemos rAF
@@ -737,26 +841,36 @@
 
   // ===== 3) Verificacion diferida: ¿aplicaron los fixes? ====================
   // Reporte de canvas: ratio backing-store / tam CSS y blend computado.
-  // Si el tope dpr llego a tiempo, el ratio debe ser ~CONFIG.MAX_DPR.
-  // Si sale ~REAL_DPR (2.81 en un A16), el parche se inyecto tarde y el
-  // juego ya habia dimensionado sus canvas: el fix de FPS NO se aplico.
+  // Con el tope MAX_DPR + el fix de ResizeObserver (v4.5), el ratio debe ser
+  // ~CONFIG.MAX_DPR. Si sale ~REAL_DPR (2.81 en un A16), devicePixelContentBox
+  // Size sigue entregando pixeles fisicos sin escalar: mirar
+  // window.__ffta2Patch.ro (mode/entries) para ver si el parche RO quedo en
+  // 'off' o cayo al fallback de constructor.
   function canvasReport() {
     const cs = document.querySelectorAll('canvas');
     const n = cs.length;
     if (!n) return '(sin canvas todavia)';
     const out = [];
-    for (let i = 0; i < Math.min(n, 12); i++) {
+    const limit = CONFIG.MAX_DPR > 0 ? CONFIG.MAX_DPR + 0.35 : Infinity;
+    let tot = 0, capped = 0;
+    for (let i = 0; i < n; i++) {
       const c = cs[i];
       const r = c.getBoundingClientRect();
-      const ratio = (r.width && c.width) ? +(c.width / r.width).toFixed(2) : 'x';
-      let blend = '';
-      try {
-        const b = getComputedStyle(c).mixBlendMode;
-        if (b && b !== 'normal') blend = '/' + b;
-      } catch (e) { /* sin acceso: omitir */ }
-      out.push(ratio + blend);
+      if (!r.width || !c.width) continue;
+      tot++;
+      if (c.width / r.width <= limit) capped++;
+      if (out.length < 12) {
+        const ratio = +(c.width / r.width).toFixed(2);
+        let blend = '';
+        try {
+          const b = getComputedStyle(c).mixBlendMode;
+          if (b && b !== 'normal') blend = '/' + b;
+        } catch (e) { /* sin acceso: omitir */ }
+        out.push(ratio + blend);
+      }
     }
-    return n + ' canvas | ratio backing/CSS' + (CONFIG.STRIP_BLENDS ? ' (y blend si != normal)' : '') + ': [' + out.join(', ') + ']';
+    return n + ' canvas | ratio backing/CSS' + (CONFIG.STRIP_BLENDS ? ' (y blend si != normal)' : '') + ': [' + out.join(', ') + ']' +
+           (tot ? ' | al tope dpr<=' + (CONFIG.MAX_DPR || 'n/a') + ': ' + capped + '/' + tot : '');
   }
 
   function checkCanvasDpr() {
@@ -770,10 +884,16 @@
       total++;
       if (c.width / r.width <= CONFIG.MAX_DPR + 0.35) capped++;
     }
+    if (total >= 2 && capped === total) {
+      log('OK: ' + total + '/' + total + ' canvas respetan el tope dpr<=' + CONFIG.MAX_DPR +
+          ' (fix v4.5 aplicado' + (ROE.entries ? ', ' + ROE.entries + ' entradas device-pixel-content-box escaladas' : '') + ')');
+      return;
+    }
     if (total >= 2 && capped < total / 2) {
       warn('!!! ' + (total - capped) + '/' + total + ' canvas NO reflejan el tope dpr<=' + CONFIG.MAX_DPR +
-           ' (ratios ~' + REAL_DPR + '): el parche llego tarde y el juego ya dimensiono sus canvas.' +
-           ' El fix de FPS no se esta aplicando. (Confirma con __ffta2Patch.canvasCheck() en partida.)');
+           ' (ratios ~' + REAL_DPR + '): devicePixelContentBoxSize de ResizeObserver esta reportando' +
+           ' pixeles fisicos reales sin escalar. Parche RO: mode=' + ROE.mode + ' entries=' + ROE.entries + '.' +
+           ' (Confirma con __ffta2Patch.canvasCheck() en partida.)');
     }
   }
 
@@ -793,6 +913,8 @@
       log('READ_FREQUENTLY_2D: ctx CPU=' + RF.cpu + ' GPU=' + RF.gpu +
           ' | lecturas=' + RF.reads + ' copias=' + RF.copies + ' re-copias=' + RF.recopies);
     }
+    log('ResizeObserver: mode=' + ROE.mode + ' | entradas device-px escaladas=' + ROE.entries +
+        ' | lecturas=' + ROE.reads);
     if (cssActive) {
       scanAllSheets();
       const st = cssStatus();
@@ -818,6 +940,7 @@
     checkCanvasDpr();
     if (RF_MODE !== false && ms >= 35000) {
       log('readFreq(' + ms + 'ms):', JSON.stringify(RF));
+      log('resizeObs(' + ms + 'ms):', JSON.stringify(ROE));
     }
   }, ms));
 
@@ -854,5 +977,6 @@
       ', blends=' + (CONFIG.STRIP_BLENDS ? 'neutralizados' : 'originales') +
       (CONFIG.FRAME_CAP ? (', frameCap=' + CONFIG.FRAME_CAP + 'fps') : '') +
       ', renderScale=' + (RS.on ? CONFIG.RENDER_SCALE.toFixed(3) : 'off') +
-      ', readFreq=' + RF.mode);
+      ', readFreq=' + RF.mode +
+      ', roDevPx=' + (ROE.on ? 'escalado x' + ROE.scale.toFixed(4) : 'off'));
 })();
