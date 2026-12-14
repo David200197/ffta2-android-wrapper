@@ -136,6 +136,31 @@
 //     (umbral de 8px) / pellizco. El zoom nativo del WebView sigue apagado
 //     (setSupportZoom(false) + LOCK_ZOOM): solo actua el zoom del propio juego.
 //
+// -----------------------------------------------------------------------------
+// v4.7.1 — arrastrar personajes ENTRE "Active" y "Reserve" con el dedo:
+//   - SINTOMA: dentro de cada seccion el arrastre funcionaba, pero al cruzar de
+//     Reserve a Active (o al reves) el personaje "se soltaba" y volvia a su sitio.
+//   - CAUSA (main-D1gRUvhc.js, componente del roster `ig` + hook Lu): las dos
+//     secciones se pintan con componentes distintos (tarjeta <button
+//     .roster-card> arriba, <span .roster-tile> abajo) y cada una es un array
+//     de hijos distinto. Al cruzar, Preact DESMONTA el elemento donde empezo
+//     el toque y monta otro nuevo en la otra seccion. En Chromium los eventos
+//     `touchmove` de un gesto tactil siguen yendo al elemento ORIGINAL aunque
+//     ya este fuera del DOM, y desde un nodo desconectado NO llegan a
+//     document/window. Nuestro touchmove de v4.6 (document, captura) quedaba
+//     sordo -> sin preventDefault -> el navegador reclama el gesto como scroll
+//     -> pointercancel -> el juego lo trata como "soltar sin cambios".
+//     Con raton en PC no pasa porque los listeners del juego estan en window y
+//     no dependen del elemento de origen.
+//   - FIX 1: el bloqueo de scroll tambien se registra (no pasivo) en el propio
+//     elemento tactil y en su tarjeta; esos nodos siguen recibiendo el touchmove
+//     aunque queden desconectados.
+//   - FIX 2 (red de seguridad): si aun asi llega un pointercancel con el
+//     arrastre armado y ya en movimiento, se convierte en un pointerup sintetico
+//     en el ultimo punto -> el personaje se SUELTA donde esta el dedo (se aplica
+//     el cambio) en vez de revertirse.
+//   - Telemetria: __ffta2Patch.sortTouch.rescued (cancelaciones convertidas).
+//
 // Los logs se ven en:
 //   - chrome://inspect  (con el movil por USB, WebView debugging activo)
 //   - adb logcat -s chromium:I   (o "dev.bat logs-all chromium")
@@ -143,7 +168,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.7.0';
+  const VERSION = '4.7.1';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -1027,7 +1052,7 @@
   // ===== 3c) Reordenar personajes con el dedo (v4.6) ========================
   // Pulsacion larga arma el arrastre; el resto de gestos sigue siendo scroll.
   // Ver el changelog v4.6.0 para la causa. Telemetria: __ffta2Patch.sortTouch.
-  const ST = { on: !!CONFIG.SORT_TOUCH_FIX, armed: 0, cancelled: 0 };
+  const ST = { on: !!CONFIG.SORT_TOUCH_FIX, armed: 0, cancelled: 0, rescued: 0 };
   window.__ffta2Patch.sortTouch = ST;
   if (ST.on) (function sortTouchFix() {
     const SEL = '[data-sortable-place]';
@@ -1060,6 +1085,22 @@
 
     let pending = null;  // pulsacion larga en espera
     let armed = false;   // arrastre armado -> bloquear scroll
+    let lastPt = null;   // ultimo punto del dedo con el arrastre armado
+    let guards = [];     // nodos con su propio touchmove no pasivo (ver v4.7.1)
+
+    // Bloqueo de scroll registrado EN los nodos del toque (no solo en document):
+    // al cruzar Active<->Reserve el juego desmonta el nodo de origen y el
+    // touchmove, que sigue yendo a el, ya no llega a document.
+    const blockScroll = (ev) => { if (armed && ev.cancelable) ev.preventDefault(); };
+    const addGuard = (node) => {
+      if (!node || !node.addEventListener || guards.indexOf(node) !== -1) return;
+      node.addEventListener('touchmove', blockScroll, { passive: false });
+      guards.push(node);
+    };
+    const clearGuards = () => {
+      for (const n of guards) n.removeEventListener('touchmove', blockScroll);
+      guards = [];
+    };
 
     const cancelPending = () => {
       if (!pending) return;
@@ -1077,6 +1118,9 @@
       if (!el) return;
       e.stopPropagation();
       if (pending) { clearTimeout(pending.timer); pending = null; }
+      clearGuards();
+      addGuard(e.target);
+      addGuard(el);
 
       const sx = e.clientX, sy = e.clientY, id = e.pointerId;
       pending = {
@@ -1085,6 +1129,7 @@
           pending = null;
           if (!el.isConnected) return;
           armed = true;
+          lastPt = null;
           ST.armed++;
           try { navigator.vibrate && navigator.vibrate(12); } catch (_) {}
           el.dispatchEvent(new PointerEvent('pointerdown', {
@@ -1102,12 +1147,34 @@
           Math.hypot(e.clientX - pending.sx, e.clientY - pending.sy) > pending.slop) {
         cancelPending();
       }
+      if (armed && e.isTrusted && e.pointerType === 'touch') {
+        lastPt = { x: e.clientX, y: e.clientY, id: e.pointerId };
+      }
+    }, true);
+
+    // 2b) Red de seguridad (v4.7.1): si el navegador cancela el gesto con el
+    //     arrastre armado y ya en movimiento, lo cerramos como SOLTAR en el
+    //     ultimo punto en vez de dejar que el juego lo revierta. Debe
+    //     registrarse ANTES que `end` (para correr primero).
+    window.addEventListener('pointercancel', (e) => {
+      if (!armed || !lastPt || !e.isTrusted || e.pointerType !== 'touch') return;
+      e.stopImmediatePropagation();
+      const pt = lastPt;
+      armed = false; lastPt = null; clearGuards();
+      ST.rescued++;
+      window.dispatchEvent(new PointerEvent('pointerup', {
+        bubbles: true, cancelable: true, composed: true,
+        pointerId: pt.id, pointerType: 'mouse', isPrimary: true,
+        button: 0, buttons: 0, clientX: pt.x, clientY: pt.y,
+      }));
     }, true);
 
     // 3) Fin del gesto: limpiar estado.
     const end = () => {
       if (pending) cancelPending();
       armed = false;
+      lastPt = null;
+      clearGuards();
     };
     window.addEventListener('pointerup', end, true);
     window.addEventListener('pointercancel', end, true);
