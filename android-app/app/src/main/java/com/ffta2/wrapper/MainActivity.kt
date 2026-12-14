@@ -3,15 +3,18 @@ package com.ffta2.wrapper
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.InputMethodManager
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
@@ -26,6 +29,14 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var gamepad: GamepadOverlay
 
+    // ---- Teclado (v4.8) ----
+    private lateinit var outer: FrameLayout        // raiz: contenido + boton de cerrar teclado
+    private lateinit var content: FrameLayout      // WebView + mando; es lo que se desplaza
+    private lateinit var keyboardButton: KeyboardCloseButton
+    private var imeBottom = 0                      // alto del teclado en px (0 = cerrado)
+    private var cutoutRight = 0
+    private var navRight = 0                       // barra de navegacion (atras/inicio/recientes) visible a la derecha, px
+
     // ---- Selector de archivos (ROM .nds) ----
     // El WebView NO abre dialogos de archivos por si mismo: le pide a la app
     // host via WebChromeClient.onShowFileChooser(). Sin esto, el boton
@@ -35,6 +46,21 @@ class MainActivity : Activity() {
     companion object {
         private const val TARGET = "https://ffta2.dev/"
         private const val REQ_FILE_CHOOSER = 1001
+
+        // TECLADO (v4.8): boton nativo "ocultar teclado" encima del teclado,
+        // como respaldo por si el teclado del usuario no trae el suyo.
+        // Ponlo en false si prefieres solo la tecla "Hecho" del teclado.
+        private const val SHOW_KEYBOARD_CLOSE_BUTTON = true
+
+        // Posicion/tamano del boton (en dp). AJUSTA A OJO AQUI:
+        //  - RIGHT: distancia al borde derecho. Mas grande = mas a la IZQUIERDA.
+        //           (se le suma automaticamente el ancho de la barra de
+        //           navegacion si esta visible)
+        //  - BOTTOM: separacion sobre el teclado. Mas grande = mas ARRIBA.
+        //  - SIZE: diametro del boton.
+        private const val KEYBOARD_BTN_RIGHT_DP = 20
+        private const val KEYBOARD_BTN_BOTTOM_DP = 8
+        private const val KEYBOARD_BTN_SIZE_DP = 46
     }
 
     // true cuando el WebView ya fue destruido (onDestroy / closeGame):
@@ -77,7 +103,7 @@ class MainActivity : Activity() {
 
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
-        webView = WebView(this).apply {
+        webView = KeyboardWebView(this).apply {
             // Fondo negro para que cualquier "gap" durante la carga
             // o debajo del cutout combine con el tema oscuro del juego.
             setBackgroundColor(Color.BLACK)
@@ -92,7 +118,7 @@ class MainActivity : Activity() {
             BoosterMode.openDndSettings(this)
         }
 
-        val root = FrameLayout(this).apply {
+        content = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(
                 webView,
@@ -109,7 +135,36 @@ class MainActivity : Activity() {
                 )
             )
         }
-        setContentView(root)
+
+        // Boton nativo de cerrar teclado: encima de todo, oculto hasta que
+        // aparezca el teclado (ver onKeyboardInsets).
+        keyboardButton = KeyboardCloseButton(this).apply {
+            visibility = View.GONE
+            setOnClickListener { hideKeyboard() }
+        }
+        outer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(
+                content,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            addView(
+                keyboardButton,
+                FrameLayout.LayoutParams(dpi(KEYBOARD_BTN_SIZE_DP), dpi(KEYBOARD_BTN_SIZE_DP)).apply {
+                    gravity = Gravity.BOTTOM or Gravity.END
+                }
+            )
+            // Solo OBSERVA los insets (no los consume): el mando sigue
+            // recibiendo los suyos (cutout) como antes.
+            setOnApplyWindowInsetsListener { v, insets ->
+                onKeyboardInsets(insets)
+                v.onApplyWindowInsets(insets)
+            }
+        }
+        setContentView(outer)
 
         with(webView.settings) {
             javaScriptEnabled = true
@@ -392,6 +447,123 @@ class MainActivity : Activity() {
         if (isFinishing) {
             exitProcess(0)
         }
+    }
+
+    // ======================================================================
+    // TECLADO (v4.8)
+    //
+    // Experiencia pensada para jugar en horizontal:
+    //  - KeyboardWebView pide al teclado el modo ACOPLADO normal (sin pantalla
+    //    completa / "extract UI", que es lo que partia las teclas a izquierda y
+    //    derecha) y la tecla Enter como "Hecho" en campos de una linea.
+    //  - La ventana NO se redimensiona (redimensionar un WebView con el viewport
+    //    virtual de patch.js obligaria al juego a recolocarlo todo): al abrir el
+    //    teclado se DESPLAZA hacia arriba el contenido SOLO lo justo para que el
+    //    campo enfocado quede visible, con animacion corta, y vuelve a su sitio
+    //    al cerrar. Si el campo ya se ve, no se mueve nada.
+    //  - Mientras el teclado esta abierto aparece un boton nativo de cerrar
+    //    encima de el. Atras (gesto/boton) tambien lo cierra: lo maneja Android.
+    // ======================================================================
+
+    private fun dpi(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun onKeyboardInsets(insets: WindowInsets) {
+        val ime = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (insets.isVisible(WindowInsets.Type.ime()))
+                insets.getInsets(WindowInsets.Type.ime()).bottom else 0
+        } else {
+            legacyImeBottom(insets)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            cutoutRight = insets.displayCutout?.safeInsetRight ?: 0
+        }
+        val navR = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            insets.getInsets(WindowInsets.Type.navigationBars()).right
+        } else {
+            legacyNavRight(insets)
+        }
+        if (ime == imeBottom && navR == navRight) return
+        imeBottom = ime
+        navRight = navR
+        updateKeyboardUi()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyNavRight(insets: WindowInsets): Int =
+        maxOf(0, insets.systemWindowInsetRight - cutoutRight)
+
+    // Android 7-10: no hay Type.ime(); el teclado se deduce de la diferencia
+    // entre los insets del sistema y los estables (barras).
+    @Suppress("DEPRECATION")
+    private fun legacyImeBottom(insets: WindowInsets): Int {
+        val extra = insets.systemWindowInsetBottom - insets.stableInsetBottom
+        return if (extra > outer.height * 0.15f) insets.systemWindowInsetBottom else 0
+    }
+
+    private fun updateKeyboardUi() {
+        if (imeBottom > 0) {
+            if (SHOW_KEYBOARD_CLOSE_BUTTON) {
+                (keyboardButton.layoutParams as FrameLayout.LayoutParams).apply {
+                    bottomMargin = imeBottom + dpi(KEYBOARD_BTN_BOTTOM_DP)
+                    // Corrido a la izquierda: deja libre la zona de la barra de
+                    // navegacion (que algunos moviles fuerzan a mostrarse con
+                    // el teclado abierto) y no tapa botones del juego.
+                    rightMargin = dpi(KEYBOARD_BTN_RIGHT_DP) + cutoutRight + navRight
+                }
+                keyboardButton.requestLayout()
+                keyboardButton.visibility = View.VISIBLE
+            }
+            panContentForKeyboard()
+            keepBarsHiddenWhileTyping()
+        } else {
+            keyboardButton.visibility = View.GONE
+            content.animate().translationY(0f).setDuration(150).start()
+            // El teclado pudo traer de vuelta las barras del sistema.
+            window.decorView.post { hideSystemBars() }
+        }
+    }
+
+    /**
+     * Al abrir el teclado, Android suele traer de vuelta la barra de navegacion
+     * (atras / inicio / recientes). Se vuelve a ocultar, con reintentos porque
+     * el sistema puede mostrarla de nuevo mientras anima la entrada del teclado.
+     */
+    private fun keepBarsHiddenWhileTyping() {
+        val d = window.decorView
+        d.post { hideSystemBars() }
+        d.postDelayed({ if (imeBottom > 0) hideSystemBars() }, 250)
+        d.postDelayed({ if (imeBottom > 0) hideSystemBars() }, 700)
+    }
+
+    /** Sube el contenido solo lo necesario para que el campo enfocado no quede tapado. */
+    private fun panContentForKeyboard() {
+        if (webViewDead) return
+        val js = "(function(){var e=document.activeElement;" +
+            "if(!e||e===document.body||e===document.documentElement)return -1;" +
+            "var r=e.getBoundingClientRect();return r.bottom/window.innerHeight;})()"
+        webView.evaluateJavascript(js) { raw ->
+            val h = outer.height
+            val frac = raw?.toDoubleOrNull()
+            if (h <= 0 || frac == null || frac < 0 || imeBottom <= 0) {
+                content.animate().translationY(0f).setDuration(150).start()
+                return@evaluateJavascript
+            }
+            val fieldBottom = frac * h                     // px, sin desplazamiento
+            val visibleBottom = h - imeBottom - dpi(12)    // justo sobre el teclado
+            val shift = (fieldBottom - visibleBottom).coerceIn(0.0, imeBottom.toDouble())
+            content.animate().translationY(-shift.toFloat()).setDuration(150).start()
+        }
+    }
+
+    /**
+     * Cierra el teclado sin quitar el foco al campo (igual que el gesto Atras):
+     * el texto escrito se conserva y el juego no recibe ningun "blur".
+     */
+    private fun hideKeyboard() {
+        if (webViewDead) return
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(webView.windowToken, 0)
+        hideSystemBars()
     }
 
     // Edge-to-edge: dibujar bajo cutout + barras, barras transparentes
