@@ -1,5 +1,7 @@
 # ffta2-android-wrapper (ALFA)
 
+![alt text](docs\graph.png)
+
 App Android mínima (un WebView) que carga `https://ffta2.dev` real e inyecta, **antes de que cargue el bundle del juego**, un parche que derriba la pantalla *"Play on a PC"* y renderiza el layout de escritorio escalado al móvil.
 
 > **Diseñado para:** login con Discord + multiplayer (todo funciona porque la app está sobre el origen real `ffta2.dev`) + iteración del parche **sin servidor ni Node.js**: editas `android-app/app/src/main/assets/patch.js`, compilas con `dev.bat run`, y el cambio viaja dentro del APK.
