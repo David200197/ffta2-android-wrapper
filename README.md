@@ -1,4 +1,4 @@
-# ffta2-android-wrapper (v1.0.0)
+# ffta2-android-wrapper (ALFA)
 
 ![alt text](docs/graph.png)
 
@@ -6,7 +6,7 @@ Minimal Android app (a WebView) that loads the real `https://ffta2.dev` and inje
 
 > **Designed for:** Discord login + multiplayer (everything works because the app runs on the real origin `ffta2.dev`) + patch iteration **without a server or Node.js**: you edit `android-app/app/src/main/assets/patch.js`, build with `dev.bat run`, and the change travels inside the APK.
 >
-> **Includes:** floating virtual gamepad (AssistiveTouch-style) with D-pad + numeric keypad + right click, and a `.nds` ROM picker integrated into the game.
+> **Includes:** floating virtual gamepad (AssistiveTouch-style) with D-pad + numeric keypad, and a `.nds` ROM picker integrated into the game.
 
 ---
 
@@ -99,7 +99,7 @@ When you open the app you'll see a **floating white bubble** (AssistiveTouch-sty
 
 - **Double-tap the bubble** → activates gamepad mode.
 - **Left panel**: movement D-pad (Q W E / A D / S) + *Esc* button top-left.
-- **Right panel**: numeric keypad 1..9 + **right-click** button (fires `contextmenu` at the last touched point).
+- **Right panel**: numeric keypad 1..9.
 - **Bottom-center panel**: **X** button → returns to the bubble.
 - **Classic / Modern switch**:
   - **Classic**: `WASD` to move, `E` to wait.

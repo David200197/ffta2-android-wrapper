@@ -1,4 +1,4 @@
-# ffta2-android-wrapper (v1.0.0)
+# ffta2-android-wrapper (ALFA)
 
 ![alt text](docs/graph.png)
 
@@ -6,7 +6,7 @@ App Android mínima (un WebView) que carga `https://ffta2.dev` real e inyecta, *
 
 > **Diseñado para:** login con Discord + multiplayer (todo funciona porque la app está sobre el origen real `ffta2.dev`) + iteración del parche **sin servidor ni Node.js**: editas `android-app/app/src/main/assets/patch.js`, compilas con `dev.bat run`, y el cambio viaja dentro del APK.
 >
-> **Incluye:** mando virtual flotante (estilo AssistiveTouch) con cruceta + teclado numérico + clic derecho, y selector de ROMs `.nds` integrado en el juego.
+> **Incluye:** mando virtual flotante (estilo AssistiveTouch) con cruceta + teclado numérico, y selector de ROMs `.nds` integrado en el juego.
 
 ---
 
@@ -99,7 +99,7 @@ Al abrir la app verás una **burbuja blanca flotante** (estilo AssistiveTouch) e
 
 - **Doble toque en la burbuja** → activa el modo mando.
 - **Panel izquierdo**: cruceta de movimiento (Q W E / A D / S) + botón *Esc* arriba-izquierda.
-- **Panel derecho**: teclado numérico 1..9 + botón de **clic derecho** (dispara `contextmenu` en el último punto tocado).
+- **Panel derecho**: teclado numérico 1..9.
 - **Panel inferior centro**: botón **X** → vuelve a la burbuja.
 - **Switch Clásico / Moderno**:
   - **Clásico**: `WASD` para moverse, `E` para esperar.
