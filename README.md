@@ -109,6 +109,17 @@ When you open the app you'll see a **floating white bubble** (AssistiveTouch-sty
 
 Touches that **don't** land on a gamepad button pass through to the game, so you can touch the map/UI with the gamepad active.
 
+### Native keyboard (v4.9.1) — Android's keyboard no longer opens in the game
+
+Tapping a text field in the game (chat, search…) **does not open the Android IME** anymore: the app opens its own keyboard instead, 100% Kotlin, as a layer over the game. The look is the one from the discarded JS virtual keyboard of patch.js v4.9: night-blue palette, matching the floating gamepad and the ⚡ panel.
+
+- The background is **dimmed**, and at the **top of the screen** sits a **text box** with what you type (field title, blinking caret, placeholder, n/max counter): a focused "writing mode" that never moves the game layout. The keyboard occupies the bottom.
+- **Spanish QWERTY** with **ñ in the home row** and **3 layers** (`abc` / `?123` / `=\<`): long-press accents (á à ä â ã ª… — accent keys show a blue dot), ⇑ (tap = capitalize next letter, double tap = caps lock, shown by the line under the arrow), auto-repeating backspace, a hint line under the keys, and the blue **Enviar** key (full Enter: `keydown` → `change` → form `submit` → `keyup`, then closes; multiline fields get a newline key). Numeric/tel fields open straight on `?123`.
+- Close it with the **✕** button, by tapping the dimmed background, with the **Back** gesture, or simply by tapping the game (focus loss). The field keeps its focus (no spurious blur). Text is written into the real field using the native-setter + `input` event trick, so **React sees it exactly as if you typed it**.
+- **The system IME is locked out of the game** by three walls: `onCreateInputConnection()` returns `null`, `onCheckIsTextEditor()` returns `false`, and a **watchdog** in `MainActivity` closes it instantly if some Chromium/IME (GBoard/Samsung OneUI) still manages to open it.
+- **Only on ffta2.dev**: the Discord OAuth login (another page inside the WebView) keeps using the system keyboard, which is needed there.
+- See [GUIA-TECLADO-NATIVO.md](GUIA-TECLADO-NATIVO.md) for the technical details (JS bridge, IME blocking, color/size tuning).
+
 ---
 
 ## Iterating the patch (no server, no Node)
@@ -380,7 +391,9 @@ ffta2-android-wrapper/
 │           ├── java/com/ffta2/wrapper/
 │           │   ├── MainActivity.kt         ← WebView + ROM picker + window setup
 │           │   ├── PatchWebViewClient.kt   ← intercepts HTML + injects patch.js
-│           │   └── GamepadOverlay.kt       ← floating virtual gamepad (Canvas + KeyEvents)
+│           │   ├── GamepadOverlay.kt       ← floating virtual gamepad (Canvas + KeyEvents)
+│           │   ├── KeyboardSupport.kt      ← KeyboardWebView (blocks the IME in-game)
+│           │   └── NativeKeyboard.kt       ← native keyboard v4.9.1 (layer + JS bridge)
 │           └── res/values/strings.xml
 └── web-sandbox/                ← Playwright (Chromium) replica of PatchWebViewClient
     ├── package.json

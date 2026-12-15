@@ -38,8 +38,10 @@ class PatchWebViewClient(
     // (v4.5) Ciclos de carga de página (hilo UI): el mando los usa para poner
     // la burbuja en modo "spinner" mientras navega un enlace y cerrar el
     // acceso rápido / mando virtual que estuvieran abiertos.
-    private val onLoadStarted: () -> Unit = {},
-    private val onLoadFinished: () -> Unit = {}
+    // (v4.9) Ahora reciben la URL: el teclado nativo la usa para saber si el
+    // IME de Android debe quedar bloqueado (páginas del juego) o no.
+    private val onLoadStarted: (String?) -> Unit = {},
+    private val onLoadFinished: (String?) -> Unit = {}
 ) : WebViewClient() {
 
     private val appContext = context.applicationContext
@@ -55,6 +57,21 @@ class PatchWebViewClient(
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+        // (v4.9) ¿Es una página del juego? Lo usan este cliente (interceptar)
+        // y el teclado nativo (decidir si bloquea el IME de Android).
+        fun isGameHost(host: String?): Boolean =
+            host != null && (host.equals("ffta2.dev", true) || host.endsWith(".ffta2.dev", true))
+
+        fun isGameUrl(url: String?): Boolean {
+            if (url == null) return false
+            val host = try {
+                Uri.parse(url).host
+            } catch (e: Throwable) {
+                null
+            }
+            return isGameHost(host)
+        }
 
         private const val MINIMAL_FALLBACK =
             "(function(){if(window.__ffta2Patch)return;window.__ffta2Patch={v:'fallback',at:Date.now()};" +
@@ -112,8 +129,7 @@ class PatchWebViewClient(
     /** true = el patch lo inyecta el motor (CAPA 1); false = hay que reescribir el HTML (CAPA 2). */
     var documentStartActive: Boolean = false
 
-    private fun isFfta2Host(host: String?): Boolean =
-        host != null && (host.equals("ffta2.dev", true) || host.endsWith(".ffta2.dev", true))
+    private fun isFfta2Host(host: String?): Boolean = isGameHost(host)
 
     // ---------------- CAPA 2: solo si NO hay document-start script ----------------
     override fun shouldInterceptRequest(
@@ -137,15 +153,16 @@ class PatchWebViewClient(
 
     // (v4.5) Empieza la carga de una página (frame principal): aviso al
     // mando — burbuja -> spinner. La llamada a super es no-op, higiene.
+    // (v4.9) Además se informa de la URL que empieza a cargar.
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
-        onLoadStarted()
+        onLoadStarted(url?.toString())
     }
 
     // ---------------- CAPA 3: red de seguridad ----------------
     override fun onPageFinished(view: WebView?, url: String?) {
         super.onPageFinished(view, url)
-        onLoadFinished() // (v4.5) fin de la carga: fuera el spinner
+        onLoadFinished(url?.toString()) // (v4.5) fin de la carga: fuera el spinner
         val v = view ?: return
         val host = Uri.parse(v.url ?: return).host
         if (!isFfta2Host(host)) return

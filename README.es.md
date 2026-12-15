@@ -109,6 +109,17 @@ Al abrir la app verás una **burbuja blanca flotante** (estilo AssistiveTouch) e
 
 Los toques que **no** caen sobre un botón del mando pasan al juego, así que puedes tocar el mapa/UI con el mando activo.
 
+### Teclado nativo (v4.9.1) — en el juego, el teclado de Android ya NO se abre
+
+Al tocar un campo de texto del juego (chat, búsqueda…) **no aparece el teclado de Android**: se abre un teclado propio de la app, 100% Kotlin, como una capa sobre el juego. El aspecto es el del teclado virtual JS descartado de patch.js v4.9: paleta **azul noche**, a juego con el mando flotante y el panel ⚡.
+
+- El fondo se **oscurece** y **arriba de la pantalla** hay una **caja de texto** con lo que vas escribiendo (título del campo, caret parpadeante, placeholder, contador n/max): un “modo escribir” para concentrarte, sin que el layout del juego se mueva. El teclado ocupa la parte de abajo.
+- **QWERTY español** con **ñ en la fila principal** y **3 capas** (`abc` / `?123` / `=\<`): acentos con pulsación larga (á à ä â ã ª… — las teclas con acentos llevan un punto azul), ⇑ (1 toque = mayúscula siguiente, doble toque = bloqueo, indicado con la raya bajo la flecha), borrado con auto-repetición, línea de pista bajo las teclas y la tecla azul **Enviar** (Enter completo: `keydown` → `change` → `submit` del form → `keyup`, y cierra; en campos multilínea inserta salto de línea). Los campos number/tel abren directo en `?123`.
+- Se cierra con el botón **✕**, tocando el fondo oscuro, con el gesto **Atrás** o solo con tocar el juego (al perder el foco). El campo **conserva el foco** (sin blur espúreo). El texto se escribe en el campo real con el truco del setter nativo + evento `input`, así que **React lo ve igual que si teclearas**.
+- **El IME del sistema queda vetado del juego** por tres muros: `onCreateInputConnection()` devuelve `null`, `onCheckIsTextEditor()` devuelve `false` y un **watchdog** en `MainActivity` lo cierra al instante si algún Chromium/IME (GBoard/Samsung OneUI) consigue abrirlo igualmente.
+- **Solo en ffta2.dev**: el login OAuth de Discord (otra página dentro del WebView) sigue usando el teclado del sistema, que allí es necesario.
+- Ver [GUIA-TECLADO-NATIVO.md](GUIA-TECLADO-NATIVO.md) para el detalle técnico (puente JS, bloqueo del IME, ajustes de color/tamaño).
+
 ---
 
 ## Iterar el parche (sin servidor, sin Node)
@@ -382,7 +393,9 @@ ffta2-android-wrapper/
 │           ├── java/com/ffta2/wrapper/
 │           │   ├── MainActivity.kt         ← WebView + selector de ROM + window setup
 │           │   ├── PatchWebViewClient.kt   ← intercepta HTML + inyecta patch.js
-│           │   └── GamepadOverlay.kt       ← mando virtual flotante (Canvas + KeyEvents)
+│           │   ├── GamepadOverlay.kt       ← mando virtual flotante (Canvas + KeyEvents)
+│           │   ├── KeyboardSupport.kt      ← KeyboardWebView (bloquea el IME en el juego)
+│           │   └── NativeKeyboard.kt       ← teclado propio v4.9.1 (capa + puente JS)
 │           └── res/values/strings.xml
 └── web-sandbox/                ← replica PatchWebViewClient en Playwright (Chromium)
     ├── package.json

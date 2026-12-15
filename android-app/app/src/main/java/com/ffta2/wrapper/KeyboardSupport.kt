@@ -13,26 +13,58 @@ import android.view.inputmethod.InputConnection
 import android.webkit.WebView
 
 /**
- * WebView que le pide al teclado (IME) un comportamiento "normal" (v4.8):
+ * WebView que le pide al teclado (IME) un comportamiento "normal":
  *
- *  1) IME_FLAG_NO_EXTRACT_UI + IME_FLAG_NO_FULLSCREEN
- *     En horizontal, Android/Samsung abre el teclado en modo PANTALLA COMPLETA
- *     ("extract UI"): el campo de texto se copia DENTRO del teclado, en el
- *     centro, con las teclas partidas a izquierda y derecha, y sin boton de
- *     cerrar. Estas dos banderas son la via oficial para que el teclado se
- *     muestre ACOPLADO abajo, con su disposicion QWERTY normal, dejando ver el
- *     campo real del juego.
+ *  (v4.9) TECLADO NATIVO — doble comportamiento según la página:
  *
- *  2) Accion "Hecho" (IME_ACTION_DONE)
- *     En campos de una sola linea, la tecla Enter del teclado pasa a ser
- *     "Hecho ✓": es el boton NATIVO del propio teclado para terminar y
- *     cerrarlo. La pagina sigue recibiendo la tecla Enter, como siempre.
- *     Si la pagina pidio otra accion explicita (enterkeyhint="search", "next",
- *     "send"...) se respeta.
+ *  1) Páginas del juego (ffta2.dev, [blockIme] = true):
+ *     onCreateInputConnection() devuelve null y onCheckIsTextEditor()
+ *     devuelve false (v4.9.1) → el IME de Android NUNCA se abre (ni GBoard
+ *     ni Samsung ni el extract-UI a pantalla completa). En su lugar aparece
+ *     el teclado propio de la app (NativeKeyboard.kt), que el puente JS
+ *     abre al tocar un campo. Como respaldo, si el WebView pide conexión
+ *     de teclado con blockIme=true y el teclado nativo no está abierto
+ *     (puente aún no cargado), se dispara [onImeBlocked].
+ *
+ *     v4.9.1: onCheckIsTextEditor()=false se suma al null de siempre.
+ *     Algunos Chromium/IME (GBoard/Samsung en OneUI) conseguían abrir el
+ *     teclado del sistema aunque la conexión fuese null; decirle además
+ *     al InputMethodManager que el WebView NO es un editor de texto cierra
+ *     esa vía (el foco/tap ya ni intenta arrancar el IME). Si aún así
+ *     asomara, MainActivity lo caza con el watchdog de onKeyboardInsets.
+ *
+ *  2) Otras páginas dentro del WebView (p.ej. el login OAuth de Discord):
+ *     todo como en la v4.8: el IME del sistema se abre con las banderas de
+ *     abajo. El puente del teclado nativo NO está inyectado en esos
+ *     orígenes, así que sin el IME sería imposible hacer login.
+ *
+ *  Las banderas del caso 2 son las de siempre:
+ *   - IME_FLAG_NO_EXTRACT_UI + IME_FLAG_NO_FULLSCREEN: en horizontal,
+ *     Android/Samsung abría el teclado a PANTALLA COMPLETA ("extract UI"),
+ *     con el campo copiado dentro y las teclas partidas a izquierda y
+ *     derecha, sin botón de cerrar. Estas dos banderas son la vía oficial
+ *     para que el teclado se muestre ACOPLADO abajo, en QWERTY normal.
+ *   - Acción "Hecho" (IME_ACTION_DONE) en campos de una sola línea: la
+ *     tecla Enter pasa a ser "Hecho ✓", el botón NATIVO del teclado para
+ *     terminar. La página sigue recibiendo la tecla Enter, como siempre.
+ *     Si la página pidió otra acción explícita, se respeta.
  */
 class KeyboardWebView(context: Context) : WebView(context) {
 
+    /** true = el IME de Android queda bloqueado (página del juego). */
+    var blockIme = false
+
+    /** Se dispara al pedir teclado con blockIme=true (abre el teclado nativo). */
+    var onImeBlocked: (() -> Unit)? = null
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        if (blockIme) {
+            // Juego: ni InputConnection ni IME. El teclado es NativeKeyboard.
+            // (onCreateInputConnection corre en el hilo UI → seguro invocar.)
+            onImeBlocked?.invoke()
+            return null
+        }
+
         val ic = super.onCreateInputConnection(outAttrs)
 
         outAttrs.imeOptions = outAttrs.imeOptions or
@@ -53,6 +85,18 @@ class KeyboardWebView(context: Context) : WebView(context) {
             }
         }
         return ic
+    }
+
+    /**
+     * (v4.9.1) En el juego el WebView NO es un "editor de texto": el
+     * InputMethodManager no intenta arrancar el IME al tocar/ganar foco.
+     * Segunda vía de bloqueo, además del null de onCreateInputConnection
+     * (cierra el agujero de algunos Chromium/IME que abrían igual; si aún
+     * así asomara, el watchdog de MainActivity lo caza).
+     */
+    override fun onCheckIsTextEditor(): Boolean {
+        if (blockIme) return false
+        return super.onCheckIsTextEditor()
     }
 }
 

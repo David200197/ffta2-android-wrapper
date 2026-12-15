@@ -29,6 +29,10 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var gamepad: GamepadOverlay
 
+    // (v4.9) Teclado nativo: capa propia de la app que SUSTITUYE al IME de
+    // Android dentro del juego (ver NativeKeyboard.kt).
+    private lateinit var nativeKeyboard: NativeKeyboard
+
     // ---- Teclado (v4.8) ----
     private lateinit var outer: FrameLayout        // raiz: contenido + boton de cerrar teclado
     private lateinit var content: FrameLayout      // WebView + mando; es lo que se desplaza
@@ -118,6 +122,18 @@ class MainActivity : Activity() {
             BoosterMode.openDndSettings(this)
         }
 
+        // (v4.9) TECLADO NATIVO: se crea con el WebView (le inyecta el texto
+        // con evaluateJavascript) pero todavía no se añade a la jerarquía
+        // hasta más abajo (va ENCIMA de todo). Respaldo: si el WebView pide
+        // conexión de teclado con el IME bloqueado y el puente JS no ha
+        // cargado aún, se abre igualmente.
+        nativeKeyboard = NativeKeyboard(this, webView)
+        (webView as? KeyboardWebView)?.let {
+            it.onImeBlocked = { nativeKeyboard.onImeFallback() }
+            // La primera página es el juego: IME bloqueado desde el arranque.
+            it.blockIme = PatchWebViewClient.isGameUrl(TARGET)
+        }
+
         content = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(
@@ -156,6 +172,16 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams(dpi(KEYBOARD_BTN_SIZE_DP), dpi(KEYBOARD_BTN_SIZE_DP)).apply {
                     gravity = Gravity.BOTTOM or Gravity.END
                 }
+            )
+            // (v4.9) El teclado nativo va ENCIMA de todo (también del botón
+            // de cerrar del IME, que solo aparece en páginas ajenas al
+            // juego, como el login OAuth de Discord).
+            addView(
+                nativeKeyboard,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
             )
             // Solo OBSERVA los insets (no los consume): el mando sigue
             // recibiendo los suyos (cutout) como antes.
@@ -263,11 +289,22 @@ class MainActivity : Activity() {
                     }
                 }
             },
-            onLoadStarted = { gamepad.setLoading(true) },
-            onLoadFinished = { gamepad.setLoading(false) }
+            onLoadStarted = { url ->
+                gamepad.setLoading(true)
+                nativeKeyboard.onPageStarted(url)
+            },
+            onLoadFinished = { url ->
+                gamepad.setLoading(false)
+                nativeKeyboard.lateInject(url)
+            }
         )
         client.documentStartActive = PatchWebViewClient.installDocumentStartScript(webView, this)
         webView.webViewClient = client
+
+        // (v4.9) Puente del teclado nativo (interfaz JS + script
+        // document-start). ANTES de loadUrl()/restoreState(), igual que el
+        // patch: así el puente existe antes de que cargue la página.
+        nativeKeyboard.install()
 
         val restored = savedInstanceState != null && webView.restoreState(savedInstanceState) != null
         if (!restored) webView.loadUrl(TARGET)
@@ -450,9 +487,27 @@ class MainActivity : Activity() {
     }
 
     // ======================================================================
-    // TECLADO (v4.8)
+    // TECLADO (v4.8 + v4.9 + v4.9.1)
     //
-    // Experiencia pensada para jugar en horizontal:
+    // v4.9.1 — VALLADO ANTI-IME: en las paginas del juego el teclado de
+    //  Android esta PROHIBIDO (null + onCheckIsTextEditor false en
+    //  KeyboardWebView). Algunos Chromium/IME (GBoard, Samsung OneUI)
+    //  conseguian abrirlo igual: si sus insets aparecen en el juego, se
+    //  cierra AL INSTANTE (watchdog de onKeyboardInsets, con reintentos).
+    //  La tecla OK pasa a ser "Enviar" y el teclado nativo adopta el diseño
+    //  azul noche del teclado virtual descartado de patch.js (caja ARRIBA
+    //  de la pantalla, teclado ABAJO, ENe en la fila principal, 3 capas).
+    //
+    // v4.9 — EN EL JUEGO ya NO se usa el IME de Android: al tocar un campo
+    //  aparece el TECLADO NATIVO de la app (NativeKeyboard.kt), una capa
+    //  sobre el juego con el fondo oscurecido, la caja de texto ARRIBA
+    //  ("modo escribir", con lo que vas tecleando), teclado QWERTY con
+    //  acentos/simbolos y boton de cerrar. Todo lo de esta seccion v4.8
+    //  (desplazar el contenido, boton de cerrar...) ya SOLO aplica a las
+    //  paginas ajenas al juego (login OAuth de Discord), donde el IME del
+    //  sistema sigue funcionando.
+    //
+    // v4.8 (paginas ajenas al juego):
     //  - KeyboardWebView pide al teclado el modo ACOPLADO normal (sin pantalla
     //    completa / "extract UI", que es lo que partia las teclas a izquierda y
     //    derecha) y la tecla Enter como "Hecho" en campos de una linea.
@@ -482,10 +537,53 @@ class MainActivity : Activity() {
         } else {
             legacyNavRight(insets)
         }
+        if (ime > 0 && isGamePage()) {
+            // (v4.9.1) El IME del sistema se coló en el juego: cierre al
+            // instante, sin desplazar el contenido ni mostrar el botón de
+            // cerrar (eso es solo para páginas ajenas al juego).
+            killSystemIme()
+            if (imeBottom != 0) {
+                imeBottom = 0
+                updateKeyboardUi()
+            }
+            return
+        }
         if (ime == imeBottom && navR == navRight) return
         imeBottom = ime
         navRight = navR
         updateKeyboardUi()
+    }
+
+    /** true mientras la página actual es del juego (IME de Android bloqueado). */
+    private fun isGamePage(): Boolean =
+        ::webView.isInitialized && !webViewDead &&
+            (webView as? KeyboardWebView)?.blockIme == true
+
+    /**
+     * (v4.9.1) Cierra el IME del sistema a la fuerza. Con reintentos: el
+     * IME puede volver a asomar mientras Chromium termina de procesar el
+     * toque (ocultar sin IME abierto es un no-op seguro).
+     */
+    private fun killSystemIme() {
+        hideImeNow()
+        hideSystemBars()
+        val d = window.decorView
+        d.postDelayed({ if (isGamePage()) hideImeNow() }, 250)
+        d.postDelayed({ if (isGamePage()) hideImeNow() }, 700)
+    }
+
+    private fun hideImeNow() {
+        if (!isGamePage()) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.decorView.windowInsetsController?.hide(WindowInsets.Type.ime())
+            } else {
+                @Suppress("DEPRECATION")
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                    .hideSoftInputFromWindow(webView.windowToken, 0)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -633,6 +731,11 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        // (v4.9) Atrás cierra primero el teclado nativo, sin navegar.
+        if (nativeKeyboard.isShowing) {
+            nativeKeyboard.dismiss(commitField = true)
+            return
+        }
         if (!webViewDead && webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
 }
