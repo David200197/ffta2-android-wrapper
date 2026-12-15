@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * Test del puente JS del teclado nativo (NativeKeyboard.kt / BRIDGE_JS).
+ * Test del puente JS del teclado nativo (assets/native-keyboard-bridge.js).
  *
- * Extrae BRIDGE_JS del archivo Kotlin y lo ejecuta en un DOM simulado,
+ * Carga el archivo JS (por defecto el fuente; pasa la ruta del .min.js como
+ * argumento para probar tambien el minificado) y lo ejecuta en un DOM simulado,
  * cubriendo: apertura por focusin, supresion de autofocus, cambio de campo,
  * blur con cierre, __nkSet (setter nativo + evento input, el truco de
  * React), __nkEnter (Enter COMPLETO: keydown -> change -> submit del form
@@ -16,21 +17,20 @@ const fs = require('fs');
 const vm = require('vm');
 const path = require('path');
 
-const KT_FILE = path.resolve(
+const JS_FILE = path.resolve(
   process.argv[2] ||
-  path.join(__dirname, '..', 'android-app', 'app', 'src', 'main', 'java', 'com', 'ffta2', 'wrapper', 'NativeKeyboard.kt')
+  path.join(__dirname, '..', 'android-app', 'app', 'src', 'main', 'assets', 'native-keyboard-bridge.js')
 );
 
 // ---------------------------------------------------------------------------
-// Extraer BRIDGE_JS del Kotlin (raw string entre """ ... """)
+// Cargar el puente desde su archivo JS (fuente o minificado)
 // ---------------------------------------------------------------------------
-const kt = fs.readFileSync(KT_FILE, 'utf8');
-const m = kt.match(/BRIDGE_JS = """([\s\S]*?)"""/);
-if (!m) {
-  console.error('FAIL: no se encontro BRIDGE_JS en NativeKeyboard.kt');
+if (!fs.existsSync(JS_FILE)) {
+  console.error('FAIL: no se encontro ' + JS_FILE);
   process.exit(1);
 }
-const BRIDGE_JS = m[1].replace(/\r\n/g, '\n');
+const BRIDGE_JS = fs.readFileSync(JS_FILE, 'utf8').replace(/\r\n/g, '\n');
+console.log('Puente: ' + path.basename(JS_FILE) + ' (' + BRIDGE_JS.length + ' bytes)');
 
 // ---------------------------------------------------------------------------
 // DOM simulado
@@ -407,7 +407,7 @@ async function run() {
     sandbox.document.activeElement = tel;
     api.dispatch('focusin', tel);
     check('tel abre el teclado', api.calls.onFocus.length === 2, api.calls.onFocus.length);
-    check('sin placeholder el titulo es "Escribir"', api.calls.onFocus[1].label === 'Escribir', api.calls.onFocus[1]);
+    check('sin placeholder el titulo es "Type here"', api.calls.onFocus[1].label === 'Type here', api.calls.onFocus[1]);
   }
 
   console.log('== 12. Campos ocultos: solo si el foco viene de un toque ==');

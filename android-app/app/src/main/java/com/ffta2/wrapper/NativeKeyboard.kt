@@ -53,7 +53,7 @@ import java.util.Locale
  *
  * How it works (3 pieces):
  *
- *  1) JS BRIDGE ([BRIDGE_JS]): a mini-script (separate from patch.js, NOT
+ *  1) JS BRIDGE (assets/native-keyboard-bridge[.min].js): a mini-script (separate from patch.js, NOT
  *     touched) injected at document-start ONLY on ffta2.dev. It listens to
  *     focusin / focusout / click on <input>/<textarea> and notifies Kotlin
  *     via addJavascriptInterface. It also exposes window.__nkSet (writes to
@@ -103,143 +103,34 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
         /** How much the layer darkens the game (0..1). 0 = transparent, 0.55 = original. */
         private const val SCRIM_ALPHA = 0.85f
 
-        /**
-         * JS bridge (document-start, ffta2.dev). Mind the Kotlin format:
-         * it is a raw string, the JS cannot use the dollar sign.
-         *
-         * Decisions already taken on the JS side (so Kotlin doesn't repeat them):
-         *  - autofocus on page load (without a user tap) -> does NOT open
-         *    the keyboard, like Chrome does.
-         *  - hidden inputs -> ignored, EXCEPT if focus comes from a real tap
-         *    (hidden capturers of the emulator).
-         *  - when the user closes it, window.__nkClosedAt is set: if the page
-         *    re-focuses the field programmatically right after (chats that
-         *    "recapture" focus after sending), it is ignored to avoid bouncing.
-         *  - click on an ALREADY focused field reopens the keyboard (focusin
-         *    does not repeat if the field never lost focus).
-         *  - supports shadow DOM (composedPath + deepActive) and iframes.
-         *  - info() sends the field title (placeholder / aria-label / name)
-         *    and the type (number/tel -> ?123 layer).
-         */
-        private const val BRIDGE_JS = """(function(){
- if(window.__nkBridge)return;window.__nkBridge=true;
- var B=window.NativeKeyboardBridge;if(!B)return;
- var TYPABLE={text:1,search:1,password:1,email:1,url:1,tel:1,nickname:1,number:1,textarea:1};
- var touched=false,lastTouch=0;
- document.addEventListener('touchstart',function(){touched=true;lastTouch=Date.now()},true);
- document.addEventListener('mousedown',function(){touched=true;lastTouch=Date.now()},true);
- function ok(el){
-  try{
-   if(!el||!el.tagName||el.disabled||el.readOnly)return false;
-   if(el.isContentEditable===true)return true;
-   var tg=el.tagName;
-   if(tg!=='INPUT'&&tg!=='TEXTAREA')return false;
-   var t=tg==='TEXTAREA'?'textarea':(el.getAttribute('type')||'text').toLowerCase();
-   return !!TYPABLE[t];
-  }catch(x){return false}
- }
- function label(el){
-  try{
-   var l=el.getAttribute('placeholder')||el.getAttribute('aria-label')||el.getAttribute('name')||'';
-   if(!l&&el.tagName==='TEXTAREA')l='Text';
-   if(!l)l='Type here';
-   return l.length>48?l.slice(0,48)+'\u2026':l;
-  }catch(x){return 'Type here'}
- }
- function info(el){
-  var t=el.tagName==='TEXTAREA'?'textarea':(el.getAttribute('type')||'text');
-  var r=el.getBoundingClientRect();
-  return JSON.stringify({
-   host:location.host,
-   value:(el.isContentEditable===true)?(el.textContent||''):String(el.value==null?'':el.value),
-   label:label(el),
-   type:t.toLowerCase(),
-   multiline:el.tagName==='TEXTAREA',
-   password:t==='password',
-   maxLength:el.maxLength>0?el.maxLength:-1,
-   placeholder:el.getAttribute('placeholder')||'',
-   visible:r.width>0&&r.height>0
-  });
- }
- function realTarget(e){
-  try{if(e.composedPath&&e.composedPath().length)return e.composedPath()[0]}catch(x){}
-  return e.target;
- }
- function deepActive(){
-  var el=document.activeElement,hops=0;
-  while(el&&el.shadowRoot&&el.shadowRoot.activeElement&&hops<5){el=el.shadowRoot.activeElement;hops++}
-  if(el&&el.tagName==='IFRAME'){try{var d=el.contentDocument;if(d&&d.activeElement)el=d.activeElement}catch(x){}}
-  return el;
- }
- document.addEventListener('focusin',function(e){
-  var el=realTarget(e);if(!ok(el))return;
-  var now=Date.now(),closed=window.__nkClosedAt||0;
-  if(closed&&now-closed<900&&lastTouch<=closed)return;
-  window.__nkClosedAt=0;
-  if(!touched)return;
-  var r=el.getBoundingClientRect();
-  var tap=now-lastTouch<800;
-  if(!tap&&(r.width<=0||r.height<=0))return;
-  try{B.onFocus(info(el))}catch(x){}
- },true);
- document.addEventListener('click',function(e){
-  if(window.__nkOpen)return;
-  var el=realTarget(e);if(!ok(el))return;
-  if(el!==deepActive())return;
-  try{B.onFocus(info(el))}catch(x){}
- },true);
- document.addEventListener('focusout',function(){
-  setTimeout(function(){
-   var a=deepActive();
-   if(a&&a!==document.body&&a!==document.documentElement&&ok(a))return;
-   try{B.onBlur()}catch(x){}
-  },130)
- },true);
- window.__nkSet=function(v){
-  var el=deepActive();if(!el||!el.tagName)return;
-  try{
-   if(el.isContentEditable===true){el.textContent=v;el.dispatchEvent(new Event('input',{bubbles:true}));return}
-   var proto=(el.tagName==='TEXTAREA')?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
-   var d=Object.getOwnPropertyDescriptor(proto,'value');
-   if(d&&d.set)d.set.call(el,v);else el.value=v;
-   el.dispatchEvent(new Event('input',{bubbles:true}));
-  }catch(x){}
- };
- window.__nkEnter=function(dirty){
-  var el=deepActive();if(!el||!el.tagName)return;
-  try{
-   var ev=new KeyboardEvent('keydown',{bubbles:true,cancelable:true,composed:true,key:'Enter',code:'Enter'});
-   try{
-    Object.defineProperty(ev,'keyCode',{get:function(){return 13}});
-    Object.defineProperty(ev,'which',{get:function(){return 13}})
-   }catch(x){}
-   el.dispatchEvent(ev);
-   if(dirty){try{el.dispatchEvent(new Event('change',{bubbles:true}))}catch(x){}}
-   if(!ev.defaultPrevented){
-    var form=null;
-    try{form=el.closest?el.closest('form'):null}catch(x){}
-    if(form){
-     var sent=false;
-     try{form.requestSubmit();sent=true}catch(x){}
-     if(!sent){try{form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))}catch(x){}}
-    }
-   }
-   var up=new KeyboardEvent('keyup',{bubbles:true,composed:true,key:'Enter',code:'Enter'});
-   try{
-    Object.defineProperty(up,'keyCode',{get:function(){return 13}});
-    Object.defineProperty(up,'which',{get:function(){return 13}})
-   }catch(x){}
-   el.dispatchEvent(up);
-  }catch(x){}
- };
- window.__nkCommit=function(dirty){
-  var el=deepActive();if(!el||!el.tagName)return;
-  if(dirty){try{el.dispatchEvent(new Event('change',{bubbles:true}))}catch(x){}}
- };
- var a0=deepActive();
- if(a0&&ok(a0)&&touched){try{B.onFocus(info(a0))}catch(x){}}
- try{B.onReady(location.host)}catch(x){}
-})();"""
+        /** Bridge assets (the minified one is preferred, like patch.js). */
+        private const val ASSET_MIN = "native-keyboard-bridge.min.js"
+        private const val ASSET_SRC = "native-keyboard-bridge.js"
+
+        @Volatile private var cachedBridge: String? = null
+
+        /** Reads the JS bridge ONCE (prefers the minified file) and caches it in memory. */
+        fun loadBridge(context: Context): String {
+            cachedBridge?.let { return it }
+            synchronized(this) {
+                cachedBridge?.let { return it }
+                val text = readAsset(context, ASSET_MIN)
+                    ?: readAsset(context, ASSET_SRC)
+                    ?: run {
+                        Log.e(TAG, "neither assets/" + ASSET_MIN + " nor assets/" + ASSET_SRC + " found: the native keyboard will not open")
+                        ""
+                    }
+                cachedBridge = text
+                return text
+            }
+        }
+
+        private fun readAsset(context: Context, name: String): String? = try {
+            context.applicationContext.assets.open(name)
+                .bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (e: Throwable) {
+            null
+        }
     }
 
     // ======================================================================
@@ -261,6 +152,9 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** JS bridge source (asset), loaded on first use. */
+    private val bridgeJs: String by lazy { loadBridge(context) }
     private var field = FieldInfo.EMPTY
     private val buffer = StringBuilder()
 
@@ -380,9 +274,10 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
             Log.e(TAG, "addJavascriptInterface failed", e)
         }
         var docStart = false
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        if (bridgeJs.isNotBlank() &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
-                WebViewCompat.addDocumentStartJavaScript(webView, BRIDGE_JS, ORIGIN_RULES)
+                WebViewCompat.addDocumentStartJavaScript(webView, bridgeJs, ORIGIN_RULES)
                 docStart = true
             } catch (e: Throwable) {
                 Log.e(TAG, "addDocumentStartJavaScript failed (lateInject will cover it)", e)
@@ -398,7 +293,7 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
      */
     fun lateInject(url: String?) {
         if (!PatchWebViewClient.isGameUrl(url)) return
-        js("if(!window.__nkBridge){" + BRIDGE_JS + "}")
+        js("if(!window.__nkBridge){\n" + bridgeJs + "\n}")
     }
 
     /**
@@ -417,7 +312,7 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
         // In case the bridge has not been injected yet (document-start not
         // supported and the page still loading): inject it right now so
         // __nkSet/__nkEnter work from the first tap.
-        js("if(!window.__nkBridge){" + BRIDGE_JS + "}")
+        js("if(!window.__nkBridge){\n" + bridgeJs + "\n}")
         open(FieldInfo.EMPTY)
     }
 
