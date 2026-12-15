@@ -1,6 +1,6 @@
 # ffta2-android-wrapper (ALFA)
 
-![alt text](docs\graph.png)
+![alt text](docs/graph.png)
 
 Minimal Android app (a WebView) that loads the real `https://ffta2.dev` and injects, **before the game bundle loads**, a patch that takes down the *"Play on a PC"* screen and renders the desktop layout scaled to mobile.
 
