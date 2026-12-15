@@ -1,4 +1,4 @@
-# ffta2-android-wrapper (ALFA)
+# ffta2-android-wrapper (v1.0.0)
 
 ![alt text](docs/graph.png)
 
@@ -405,6 +405,16 @@ ffta2-android-wrapper/
 ```
 
 `patch-server/` y cualquier dependencia de Node.js han sido eliminados del flujo principal. Si tenías una copia antigua del proyecto, bórrala.
+
+---
+
+## Créditos
+
+**Todo el mérito de la adaptación del juego original al navegador es de floodvalve, autor de [ffta2.dev](https://ffta2.dev).** El cliente del juego, su multijugador y todo lo que realmente juegas es obra suya.
+
+Este proyecto (`ffta2-android-wrapper`) es solo un envoltorio Android no oficial alrededor de su sitio: no contiene, copia ni redistribuye el juego. Únicamente carga el `https://ffta2.dev` real en un WebView y adapta cómo se presenta en un móvil (layout, mando virtual, teclado nativo). Sin su trabajo nada de esto existiría, así que apoya el proyecto original.
+
+El juego original, *Final Fantasy Tactics A2: Grimoire of the Rift*, fue desarrollado y publicado por Square Enix para Nintendo DS; todos los derechos sobre él pertenecen a sus respectivos dueños.
 
 ---
 
