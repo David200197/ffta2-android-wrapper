@@ -6,8 +6,10 @@
 // Edit THIS file, never the .min.js (it is regenerated on every build).
 //
 // Decisions already taken on the JS side (so Kotlin does not repeat them):
-//  - autofocus on page load (without a user tap) -> does NOT open the keyboard,
-//    like Chrome does.
+//  - ANY focus that is not preceded by a real user touch (<1s) -> does NOT open the
+//    keyboard (page autofocus, scripts calling focus() after the first tap, etc.).
+//  - typable fields get inputmode="none" BEFORE they are focused, so Chromium never
+//    asks Android to show its own IME (no flash of the system keyboard).
 //  - hidden inputs -> ignored, EXCEPT if focus comes from a real tap (hidden
 //    capturers of the emulator).
 //  - when the user closes it, window.__nkClosedAt is set: if the page re-focuses
@@ -19,15 +21,16 @@
 //  - info() sends the field title (placeholder / aria-label / name) and the type
 //    (number/tel -> ?123 layer).
 //
-// Exposes: window.__nkSet(v), window.__nkEnter(dirty), window.__nkCommit(dirty).
+// Exposes: window.__nkSet(v), window.__nkEnter(dirty), window.__nkCommit(dirty), window.__nkForce().
 // Needs window.NativeKeyboardBridge (addJavascriptInterface); without it, it does nothing.
 (function(){
  if(window.__nkBridge)return;window.__nkBridge=true;
  var B=window.NativeKeyboardBridge;if(!B)return;
  var TYPABLE={text:1,search:1,password:1,email:1,url:1,tel:1,nickname:1,number:1,textarea:1};
- var touched=false,lastTouch=0;
- document.addEventListener('touchstart',function(){touched=true;lastTouch=Date.now()},true);
- document.addEventListener('mousedown',function(){touched=true;lastTouch=Date.now()},true);
+ var touched=false,lastTouch=0,TAP_MS=1000;
+ function stamp(){touched=true;lastTouch=Date.now()}
+ ['touchstart','touchend','pointerdown','pointerup','mousedown'].forEach(function(t){document.addEventListener(t,stamp,true)});
+ function recent(){return Date.now()-lastTouch<TAP_MS}
  function ok(el){
   try{
    if(!el||!el.tagName||el.disabled||el.readOnly)return false;
@@ -38,6 +41,25 @@
    return !!TYPABLE[t];
   }catch(x){return false}
  }
+ function mute(el){
+  try{if(el&&el.setAttribute&&el.getAttribute('inputmode')!=='none'&&ok(el))el.setAttribute('inputmode','none')}catch(x){}
+ }
+ function muteTree(n){
+  try{
+   if(!n||n.nodeType!==1)return;
+   mute(n);
+   if(n.querySelectorAll){var l=n.querySelectorAll('input,textarea,[contenteditable]');for(var i=0;i<l.length;i++)mute(l[i])}
+  }catch(x){}
+ }
+ try{
+  var of=HTMLElement.prototype.focus;
+  HTMLElement.prototype.focus=function(){mute(this);return of.apply(this,arguments)};
+ }catch(x){}
+ try{
+  new MutationObserver(function(ms){
+   for(var i=0;i<ms.length;i++){var a=ms[i].addedNodes;for(var j=0;j<a.length;j++)muteTree(a[j])}
+  }).observe(document,{childList:true,subtree:true});
+ }catch(x){}
  function label(el){
   try{
    var l=el.getAttribute('placeholder')||el.getAttribute('aria-label')||el.getAttribute('name')||'';
@@ -73,17 +95,16 @@
  }
  document.addEventListener('focusin',function(e){
   var el=realTarget(e);if(!ok(el))return;
+  mute(el);
   var now=Date.now(),closed=window.__nkClosedAt||0;
   if(closed&&now-closed<900&&lastTouch<=closed)return;
   window.__nkClosedAt=0;
-  if(!touched)return;
-  var r=el.getBoundingClientRect();
-  var tap=now-lastTouch<800;
-  if(!tap&&(r.width<=0||r.height<=0))return;
+  if(!recent())return;
   try{B.onFocus(info(el))}catch(x){}
  },true);
  document.addEventListener('click',function(e){
   if(window.__nkOpen)return;
+  if(e.isTrusted===false||!recent())return;
   var el=realTarget(e);if(!ok(el))return;
   if(el!==deepActive())return;
   try{B.onFocus(info(el))}catch(x){}
@@ -136,7 +157,10 @@
   var el=deepActive();if(!el||!el.tagName)return;
   if(dirty){try{el.dispatchEvent(new Event('change',{bubbles:true}))}catch(x){}}
  };
- var a0=deepActive();
- if(a0&&ok(a0)&&touched){try{B.onFocus(info(a0))}catch(x){}}
+ window.__nkForce=function(){
+  var a=deepActive();
+  if(a&&ok(a)){mute(a);try{B.onFocus(info(a))}catch(x){}}
+ };
+ try{muteTree(document.documentElement)}catch(x){}
  try{B.onReady(location.host)}catch(x){}
 })();

@@ -61,6 +61,9 @@ import java.util.Locale
  *     for React inputs), window.__nkEnter(dirty) (FULL Enter: keydown ->
  *     change -> form submit -> keyup) and window.__nkCommit(dirty)
  *     (change on close, without blur: the game never sees a spurious blur).
+ *     It also sets inputmode="none" on every typable field BEFORE it is focused, so
+ *     Chromium never asks Android to show its IME, and it only opens the keyboard
+ *     if the focus comes right after a real touch (no ghost keyboards).
  *
  *  2) IME BLOCKING (KeyboardSupport.kt): on game pages,
  *     KeyboardWebView.onCreateInputConnection() returns null and
@@ -161,6 +164,9 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
     /** true while the layer is open (or opening). */
     var isShowing = false
         private set
+
+    /** The JS bridge is alive on the current page (set by onReady, cleared on navigation). */
+    @Volatile private var bridgeAlive = false
 
     /** The value changed since it was opened (for 'change' on close/send). */
     private var dirtySinceOpen = false
@@ -303,17 +309,24 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
      */
     fun onPageStarted(url: String?) {
         if (isShowing) dismiss(commitField = false)
+        bridgeAlive = false
         if (url != null) (webView as? KeyboardWebView)?.blockIme = PatchWebViewClient.isGameUrl(url)
     }
 
-    /** Opens the keyboard with an unknown field (fallback without JS bridge). */
+    /**
+     * Fallback WITHOUT a live JS bridge (old WebView without document-start).
+     *
+     * Android calls onCreateInputConnection() on many occasions that have nothing
+     * to do with the user tapping a field (app start, window focus regained,
+     * returning from background, dialogs...). So this NEVER opens an empty
+     * keyboard on its own: it only injects the bridge and asks it to open for the
+     * field that is REALLY focused (__nkForce does nothing if there is none).
+     * If the bridge is already alive it handles everything itself -> ignore.
+     */
     fun onImeFallback() {
-        if (isShowing) return
-        // In case the bridge has not been injected yet (document-start not
-        // supported and the page still loading): inject it right now so
-        // __nkSet/__nkEnter work from the first tap.
+        if (isShowing || bridgeAlive) return
         js("if(!window.__nkBridge){\n" + bridgeJs + "\n}")
-        open(FieldInfo.EMPTY)
+        js("window.__nkForce&&window.__nkForce()")
     }
 
     // (isShowing is the property above: true if the layer is open; Back closes it before navigating)
@@ -443,6 +456,7 @@ class NativeKeyboard(context: Context, private val webView: WebView) : FrameLayo
 
     /** The bridge is alive on this page -> the Android IME stays blocked. */
     private fun onBridgeReady(host: String) {
+        bridgeAlive = true
         (webView as? KeyboardWebView)?.blockIme = PatchWebViewClient.isGameHost(host)
     }
 

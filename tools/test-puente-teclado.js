@@ -48,8 +48,15 @@ function makeEl(tag, attrs = {}) {
     shadowRoot: null,
     dispatched: [],
     blurCount: 0,
+    nodeType: 1,
     getAttribute(name) {
       return attrs[name] !== undefined ? String(attrs[name]) : null;
+    },
+    setAttribute(name, v) {
+      attrs[name] = String(v);
+    },
+    querySelectorAll() {
+      return [];
     },
     getBoundingClientRect() {
       return { width: attrs.w !== undefined ? attrs.w : 120, height: attrs.h !== undefined ? attrs.h : 32 };
@@ -123,6 +130,8 @@ function makeSandbox() {
     JSON,
     Object,
     console,
+    HTMLElement: { prototype: { focus() {} } },
+    MutationObserver: class { observe() {} },
     HTMLInputElement: { prototype: {} },
     HTMLTextAreaElement: { prototype: {} },
   };
@@ -463,6 +472,64 @@ async function run() {
   }
 
   console.log('');
+  console.log('== 16. Foco programatico DESPUES del primer toque: NO abre ==');
+  {
+    const { ctx, sandbox, api } = makeSandbox();
+    vm.runInContext(BRIDGE_JS, ctx);
+    api.touch(); // el usuario toco algo (p.ej. un boton del menu)
+    await sleep(1150); // ya pasaron >1s
+    const input = makeEl('input', { type: 'text', placeholder: 'Chat...' });
+    sandbox.document.activeElement = input;
+    api.dispatch('focusin', input); // el juego hace input.focus() solo
+    check('focus() del juego sin toque reciente NO abre', api.calls.onFocus.length === 0, api.calls.onFocus.length);
+    api.touch();
+    api.dispatch('focusin', input);
+    check('toque real justo antes SI abre', api.calls.onFocus.length === 1, api.calls.onFocus.length);
+  }
+
+  console.log('== 17. inputmode="none" antes de que Chromium pida el IME ==');
+  {
+    const { ctx, sandbox, api } = makeSandbox();
+    vm.runInContext(BRIDGE_JS, ctx);
+    const input = makeEl('input', { type: 'text' });
+    sandbox.document.activeElement = input;
+    api.dispatch('focusin', input); // incluso sin toque (autofocus)
+    check('focusin pone inputmode=none', input.getAttribute('inputmode') === 'none', input.getAttribute('inputmode'));
+    const btn = makeEl('button');
+    api.dispatch('focusin', btn);
+    check('un boton NO se toca', btn.getAttribute('inputmode') === null);
+    const input2 = makeEl('input', { type: 'text' });
+    sandbox.HTMLElement.prototype.focus.call(input2);
+    check('input.focus() programatico tambien lo recibe', input2.getAttribute('inputmode') === 'none');
+  }
+
+  console.log('== 18. Click sin toque reciente: NO abre ==');
+  {
+    const { ctx, sandbox, api } = makeSandbox();
+    vm.runInContext(BRIDGE_JS, ctx);
+    const input = makeEl('input', { type: 'text' });
+    sandbox.document.activeElement = input;
+    sandbox.window.__nkOpen = 0;
+    api.dispatch('click', input); // sin ningun toque previo
+    check('click sin toque no abre', api.calls.onFocus.length === 0, api.calls.onFocus.length);
+    api.touch();
+    api.dispatch('click', input);
+    check('click con toque reciente abre', api.calls.onFocus.length === 1, api.calls.onFocus.length);
+  }
+
+  console.log('== 19. __nkForce (fallback): abre solo si hay un campo enfocado de verdad ==');
+  {
+    const { ctx, sandbox, api } = makeSandbox();
+    vm.runInContext(BRIDGE_JS, ctx);
+    sandbox.document.activeElement = sandbox.document.body;
+    sandbox.window.__nkForce();
+    check('sin campo enfocado NO abre teclado vacio', api.calls.onFocus.length === 0, api.calls.onFocus.length);
+    const input = makeEl('input', { type: 'text', value: 'abc' });
+    sandbox.document.activeElement = input;
+    sandbox.window.__nkForce();
+    check('con campo enfocado abre con su valor', api.calls.onFocus.length === 1 && api.calls.onFocus[0].value === 'abc', api.calls.onFocus);
+  }
+
   if (failures === 0) {
     console.log('PUENTE JS: TODOS LOS TESTS PASARON');
   } else {
