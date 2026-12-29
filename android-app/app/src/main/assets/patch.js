@@ -168,7 +168,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.7.1';
+  const VERSION = '4.7.2';
 
   // Idempotente: si ya corrio en este documento (document-start + red de
   // seguridad + fallback HTML), no se ejecuta dos veces.
@@ -274,7 +274,7 @@
     //   false : sin tocar (GPU en todo). Mas fluido al principio; con el
     //          tiempo: readbacks con flush (picos) y residencia GPU doble de
     //          las caches de canvas (fuga gfx medida en combate).
-    READ_FREQUENTLY_2D: 'auto',
+    READ_FREQUENTLY_2D: false,
     // Solo se escalan canvas cuyo ancho logico sea >= este valor (los pequenos
     // -minimapa, iconos- se dejan intactos).
     RENDER_MIN_W: 1000,

@@ -52,8 +52,8 @@ class GamepadOverlay(
         private const val REPEAT_DELAY_MS = 450L
         private const val REPEAT_EVERY_MS = 45L
 
-        // 8 botones en el menú radial (paso = 360/8 = 45°)
-        private const val RADIAL_STEP = 360f / 8f
+        // 10 botones en el menú radial (paso = 360/10 = 36°)
+        private const val RADIAL_STEP = 360f / 10f
 
         private const val PREFS = "gamepad"
 
@@ -84,10 +84,11 @@ class GamepadOverlay(
         val rect = RectF()
     }
 
-    private enum class Act { ESC, ATK, ENTER, ALT, GAMEPAD, HELP, CLOSE, BOOSTER }
+    private enum class Act { ESC, ATK, ENTER, ALT, TAB, RCLICK, GAMEPAD, HELP, CLOSE, BOOSTER }
     private class Btn(val act: Act, val label: String, val angleDeg: Float)
 
     private val kEsc = Key("Esc", KeyEvent.KEYCODE_ESCAPE, 1, jsEventKey = "Escape")
+    private val kTab = Key("Tab", KeyEvent.KEYCODE_TAB, 15)
     private val kQ = Key("Q", KeyEvent.KEYCODE_Q, 16)
     private val kW = Key("\u2191", KeyEvent.KEYCODE_W, 17, repeat = true, slide = true)
     private val kE = Key("E", KeyEvent.KEYCODE_E, 18)
@@ -281,6 +282,7 @@ class GamepadOverlay(
     private val closeBtn = CloseButton()
     private val modeSwitch = ModeSwitch()
     private val bubble = Bubble()
+    private val rightClick = RightClickGesture(webView) { bubble.refreshArmed() }
     private val radialMenu = RadialMenu()
     private val helpView = HelpView()
     private val boosterPanel = BoosterPanel()
@@ -319,6 +321,9 @@ class GamepadOverlay(
         addView(radialMenu, full)
         addView(helpView, full)
         addView(boosterPanel, full)
+
+        // Toques sobre el juego: RClick armado.
+        webView.setOnTouchListener(rightClick)
 
         controls.forEach { it.visibility = GONE }
         radialMenu.visibility = GONE
@@ -433,6 +438,8 @@ class GamepadOverlay(
         if (on == isRadialOn) return
         isRadialOn = on
         if (on) {
+            // Abrir la botonera cancela un RClick pendiente.
+            rightClick.armed = false
             if (isGamepadOn) setGamepadActive(false)
             releaseAll()
             bubble.visibility = GONE
@@ -586,7 +593,22 @@ class GamepadOverlay(
         private var startX = 0f
         private var startY = 0f
         private var moved = false
-        private val fade = Runnable { animate().alpha(0.45f).setDuration(300).start() }
+        private val fade = Runnable {
+            // Con RClick armado la burbuja se queda opaca como aviso.
+            if (!rightClick.armed) animate().alpha(0.45f).setDuration(300).start()
+        }
+        private val armedFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 255, 176, 32) }
+        private val armedText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textAlign = Paint.Align.CENTER
+            textSize = dp(20f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        fun refreshArmed() {
+            wake()
+            invalidate()
+        }
 
         private val detector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
@@ -638,7 +660,12 @@ class GamepadOverlay(
                 c.drawArc(arc, t * 360f, 250f, false, spinnerPaint)
                 postInvalidateOnAnimation()
             } else {
-                c.drawCircle(cx, cy, r * 0.45f, core)
+                if (rightClick.armed) {
+                    c.drawCircle(cx, cy, r, armedFill)
+                    c.drawText("R", cx, cy - (armedText.descent() + armedText.ascent()) / 2f, armedText)
+                } else {
+                    c.drawCircle(cx, cy, r * 0.45f, core)
+                }
             }
         }
 
@@ -701,10 +728,12 @@ class GamepadOverlay(
             Btn(Act.ATK,     "ATK",    -90f + 1 * RADIAL_STEP),
             Btn(Act.ENTER,   "\u21B5", -90f + 2 * RADIAL_STEP),
             Btn(Act.ALT,     "ALT",    -90f + 3 * RADIAL_STEP),
-            Btn(Act.GAMEPAD, "",       -90f + 4 * RADIAL_STEP),
-            Btn(Act.BOOSTER, "",       -90f + 5 * RADIAL_STEP),
-            Btn(Act.HELP,    "?",      -90f + 6 * RADIAL_STEP),
-            Btn(Act.CLOSE,   "\u2715", -90f + 7 * RADIAL_STEP)
+            Btn(Act.TAB,     "TAB",    -90f + 4 * RADIAL_STEP),
+            Btn(Act.RCLICK,  "RClick", -90f + 5 * RADIAL_STEP),
+            Btn(Act.GAMEPAD, "",       -90f + 6 * RADIAL_STEP),
+            Btn(Act.BOOSTER, "",       -90f + 7 * RADIAL_STEP),
+            Btn(Act.HELP,    "?",      -90f + 8 * RADIAL_STEP),
+            Btn(Act.CLOSE,   "\u2715", -90f + 9 * RADIAL_STEP)
         )
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(85, 0, 0, 0) }
@@ -895,7 +924,8 @@ class GamepadOverlay(
             textPaint.textSize = when {
                 // (v4.5) el "?" de ayuda se agrandó un poco
                 label == "?" -> r * 0.85f
-                label.length >= 3 -> r * 0.55f
+                label.length > 3 -> r * 0.42f
+                label.length == 3 -> r * 0.55f
                 label.length == 1 && label[0].code > 0x2000 -> r * 0.9f
                 else -> r * 0.72f
             }
@@ -970,6 +1000,7 @@ class GamepadOverlay(
                 Act.ATK -> pressKey(digits[0])
                 Act.ENTER -> pressKey(kEnter)
                 Act.ALT -> pressKey(kAlt)
+                Act.TAB -> pressKey(kTab)
                 else -> {}
             }
         }
@@ -980,12 +1011,17 @@ class GamepadOverlay(
                 Act.ATK -> releaseKey(digits[0])
                 Act.ENTER -> releaseKey(kEnter)
                 Act.ALT -> releaseKey(kAlt)
+                Act.TAB -> releaseKey(kTab)
                 else -> {}
             }
         }
 
         private fun triggerBtn(btn: Btn) {
             when (btn.act) {
+                Act.RCLICK -> {
+                    setRadialActive(false)
+                    rightClick.armed = true
+                }
                 Act.GAMEPAD -> openOldGamepad()
                 Act.HELP -> showHelp()
                 Act.CLOSE -> setRadialActive(false)
@@ -1114,7 +1150,8 @@ class GamepadOverlay(
                     if (btn != null) {
                         releaseBtn(btn)
                         if (btn.act == Act.GAMEPAD || btn.act == Act.HELP ||
-                            btn.act == Act.CLOSE || btn.act == Act.BOOSTER
+                            btn.act == Act.CLOSE || btn.act == Act.BOOSTER ||
+                            btn.act == Act.RCLICK
                         ) {
                             if (findButton(e.getX(i), e.getY(i)) === btn) triggerBtn(btn)
                         }
@@ -1456,6 +1493,13 @@ ATK
 
 ENTER (enter symbol)
   Press the Enter key.
+
+TAB
+  Press the Tab key.
+
+RCLICK
+  Closes the menu; the next tap on
+  the game is a right click.
 
 GAMEPAD (d-pad icon)
   Open the classic gamepad overlay.
